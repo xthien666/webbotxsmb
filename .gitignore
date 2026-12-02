@@ -1,0 +1,16 @@
+.env
+.env.*
+!.env.example
+__pycache__/
+*.pyc
+.pytest_cache/
+data/arena.db
+data/arena.db-wal
+data/arena.db-shm
+data/raw/
+web/node_modules/
+web/dist/
+xsmb_project.zip
+*.log
+.DS_Store
+Thumbs.db

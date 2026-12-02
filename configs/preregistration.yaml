@@ -1,0 +1,57 @@
+# Đăng ký trước giả thuyết (Pre-registration) cho vòng kiểm chứng mở rộng A0 -> A5
+# SHA-256 của file này được ghi vào experiments/registry.csv TRƯỚC khi chạy A2 và A5.
+
+version: "v4_ev_audit_2026-12-02"
+discovery_cutoff_date: "2023-12-31"
+cv_years: [2018, 2019, 2020, 2021, 2022, 2023]
+quasi_oos_periods:
+  period_1:
+    name: "2024"
+    start: "2024-01-01"
+    end: "2024-12-31"
+  period_2:
+    name: "2025_2026"
+    start: "2025-01-01"
+    end: "2026-12-01"
+final_decision_gate: "forward_paper_trading_60_to_100_draws"
+
+primary_payout_tables: ["traditional", "near_fair"]
+ev_targets: ["lo2_nhay", "de2", "de3", "xien2"]
+scan_only_targets: ["lo3_nhay"]
+
+hypothesis_families:
+  f1_three_digit_uniformity:
+    description: "Kiểm định phân phối đều 1.000 ô cho 3 càng Đề (G.ĐB) và 3 càng Lô (23 giải), tách theo chế độ lồng và theo đài"
+    expected_tests: 28
+    fdr_alpha: 0.05
+  f2_three_digit_cage_interactions:
+    description: "Kiểm định tương tác cặp lồng (trăm×chục, trăm×đơn vị, chục×đơn vị) và tự tương quan Lag 1..7 trên 3 càng 23 giải"
+    expected_tests: 20
+    fdr_alpha: 0.05
+  f3_xien2_pair_cooccurrence:
+    description: "Kiểm định 4.950 cặp Lô xiên 2 so với xác suất đồng xuất hiện chính xác theo cơ học Tier-WOR"
+    expected_tests: 4950
+    fdr_alpha: 0.05
+  f4_positional_bridge_107x107:
+    description: "Quét toàn bộ 11.449 cặp ghép vị trí chữ số (i, j) ngày t-1 -> Lô 2 số (số nháy & nhị phân) và Đề ngày t"
+    expected_tests: 11449
+    fdr_alpha: 0.05
+  f5_sum_touch_shadow_rules:
+    description: "Kiểm định các họ quy tắc tổng đề, chạm đầu/đuôi, bóng dương (0<->5..4<->9), bóng âm (1<->4,2<->9,3<->6,5<->8,0<->7) từ t-1 sang t"
+    expected_tests: 16
+    fdr_alpha: 0.05
+
+gate_criteria:
+  require_positive_roi_2024: true
+  require_positive_roi_2025_2026: true
+  max_adjusted_permutation_pvalue: 0.01
+  n_permutations: 2000
+  require_positive_trimmed_roi_drop_top1pct: true
+  min_bets_per_period: 20
+
+kelly_risk_controls:
+  kelly_fraction: 0.20
+  max_daily_risk_fraction: 0.02
+  max_single_bet_fraction: 0.01
+  stop_loss_drawdown: 0.30
+  allow_martingale: false

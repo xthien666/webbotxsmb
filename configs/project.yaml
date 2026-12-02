@@ -1,0 +1,52 @@
+project:
+  name: xsmb-adaptive-multi-expert
+  timezone: Asia/Ho_Chi_Minh
+  start_date: "2005-01-01"
+  end_date: "2026-12-01"
+
+regimes:
+  mechanical_end: "2016-12-31"
+  pneumatic_start: "2017-01-01"
+
+splits:
+  historical_start: "2005-01-01"
+  historical_end: "2016-12-31"
+  train_start: "2017-01-01"
+  train_end: "2021-12-31"
+  validation_start: "2022-01-01"
+  validation_end: "2023-12-31"
+  lockbox1_start: "2024-01-01"
+  lockbox1_end: "2024-12-31"
+  lockbox2_start: "2025-01-01"
+  lockbox2_end: "2026-12-01"
+
+metrics:
+  primary: loto27_mean_binary_logloss
+  secondary:
+    - gdb_last2_logloss
+    - loto27_hit_at_5
+    - loto27_hit_at_10
+    - gdb_hit_at_10
+    - loto27_brier
+
+selective_prediction_preregistered:
+  coverages: [1.0, 0.5, 0.2]
+  max_w0_weight: 0.65
+
+sources:
+  ketqua_url: "https://ketqua16.net/so-ket-qua"
+  minhngoc_month_url: "https://www.minhngoc.net.vn/tra-cuu-ket-qua-xo-so.html"
+  rongbachkim_http_url: "http://rongbachkim.com"
+  github_repos:
+    - name: khiemdoan
+      url: "https://raw.githubusercontent.com/khiemdoan/vietnam-lottery-xsmb-analysis/main/data/xsmb.csv"
+      kind: csv
+    - name: anhtuphi
+      url: "https://raw.githubusercontent.com/AnhTuPhi/xsmb-vietnam-lottery-analysis/master/data/xsmb.csv"
+      kind: csv
+    - name: dangduycuong
+      url: "https://raw.githubusercontent.com/dangduycuong/soi_cau_xsmb/main/xsmb_result.json"
+      kind: json
+    - name: itmanvn
+      url: "https://raw.githubusercontent.com/itmanvn/3cang/main/results.json"
+      kind: json

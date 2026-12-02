@@ -1,0 +1,103 @@
+# Bảng tỷ lệ trả thưởng XSMB cho vòng kiểm chứng EV (A0 -> A5)
+# Lưu ý nguyên tắc chống data-snooping:
+# - CHỈ 2 bảng trong `tables` (traditional, near_fair) được dùng để chọn chiến lược và chấm Cổng cứng (A5).
+# - Các mức trong `sensitivity_only` CHỈ dùng cho báo cáo độ nhạy sau khi đã khóa chiến lược.
+
+tables:
+  traditional:
+    description: "Mức truyền thống (ghi ngoài)"
+    lo2_nhay:
+      cost: 23.0
+      payout_per_hit: 80.0
+      kind: count
+    de2:
+      cost: 1.0
+      payout_per_hit: 70.0
+      kind: binary
+    de3:
+      cost: 1.0
+      payout_per_hit: 400.0
+      kind: binary
+    xien2:
+      cost: 1.0
+      payout_per_hit: 10.0
+      kind: binary
+    lo3_nhay:
+      cost: null
+      payout_per_hit: null
+      kind: count
+
+  near_fair:
+    description: "Mức cao (trực tuyến sát công bằng)"
+    lo2_nhay:
+      cost: 27.0
+      payout_per_hit: 99.0
+      kind: count
+    de2:
+      cost: 1.0
+      payout_per_hit: 99.0
+      kind: binary
+    de3:
+      cost: 1.0
+      payout_per_hit: 972.0
+      kind: binary
+    xien2:
+      cost: 1.0
+      payout_per_hit: 17.0
+      kind: binary
+    lo3_nhay:
+      cost: null
+      payout_per_hit: null
+      kind: count
+
+sensitivity_only:
+  not_for_selection: true
+  variants:
+    lo2_nhay_high_995:
+      target: lo2_nhay
+      cost: 27.0
+      payout_per_hit: 99.5
+      kind: count
+      note: "Lô mức cao 27 ăn 99.5"
+    de2_trad_phe_075:
+      target: de2
+      cost: 0.75
+      payout_per_hit: 70.0
+      kind: binary
+      note: "Đề truyền thống cắt phế thu 0.75 ăn 70"
+    de2_trad_phe_080:
+      target: de2
+      cost: 0.80
+      payout_per_hit: 70.0
+      kind: binary
+      note: "Đề truyền thống cắt phế thu 0.80 ăn 70"
+    de3_high_960:
+      target: de3
+      cost: 1.0
+      payout_per_hit: 960.0
+      kind: binary
+      note: "3 càng Đề mức cao biên dưới 1 ăn 960"
+    de3_high_980:
+      target: de3
+      cost: 1.0
+      payout_per_hit: 980.0
+      kind: binary
+      note: "3 càng Đề mức cao biên trên 1 ăn 980"
+    xien2_trad_11:
+      target: xien2
+      cost: 1.0
+      payout_per_hit: 11.0
+      kind: binary
+      note: "Lô xiên 2 truyền thống 1 ăn 11"
+    xien2_trad_12:
+      target: xien2
+      cost: 1.0
+      payout_per_hit: 12.0
+      kind: binary
+      note: "Lô xiên 2 truyền thống 1 ăn 12"
+    xien2_high_165:
+      target: xien2
+      cost: 1.0
+      payout_per_hit: 16.5
+      kind: binary
+      note: "Lô xiên 2 mức cao 1 ăn 16.5"

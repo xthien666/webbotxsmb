@@ -1,0 +1,74 @@
+{
+  "null_runs": [
+    {
+      "run_id": 0,
+      "logloss_delta_vs_e0": 4.210277390692685e-05,
+      "paired_pvalue": 0.8853358920518106,
+      "perm_pvalue": 0.8855572213893054,
+      "hit_at_10": 0.23987207385395637,
+      "final_w0": 0.22134859861625514
+    },
+    {
+      "run_id": 1,
+      "logloss_delta_vs_e0": 2.3342874630127852e-05,
+      "paired_pvalue": 0.7638634026224369,
+      "perm_pvalue": 0.7741129435282359,
+      "hit_at_10": 0.23816631645409028,
+      "final_w0": 0.21621334737531886
+    },
+    {
+      "run_id": 2,
+      "logloss_delta_vs_e0": 6.862388444217604e-05,
+      "paired_pvalue": 0.9946977580026184,
+      "perm_pvalue": 0.9940029985007496,
+      "hit_at_10": 0.22942431234538174,
+      "final_w0": 0.2219705951438731
+    },
+    {
+      "run_id": 3,
+      "logloss_delta_vs_e0": 2.8034389683573302e-05,
+      "paired_pvalue": 0.8104775483407659,
+      "perm_pvalue": 0.8140929535232384,
+      "hit_at_10": 0.2402985125208206,
+      "final_w0": 0.2140171904686856
+    },
+    {
+      "run_id": 4,
+      "logloss_delta_vs_e0": 1.0481963136799166e-05,
+      "paired_pvalue": 0.609137245563071,
+      "perm_pvalue": 0.6156921539230384,
+      "hit_at_10": 0.23134328831614717,
+      "final_w0": 0.20662566193434775
+    }
+  ],
+  "null_false_positives": 0,
+  "bias_injection_persistent": {
+    "logloss_delta_vs_e0": -0.0024195776392876844,
+    "paired_pvalue": 7.631754324454072e-20,
+    "perm_pvalue": 0.0004997501249375312,
+    "hit_at_10": 0.34029851410625334,
+    "lift_at_10": 1.4318875736183683,
+    "final_weights": {
+      "e0_uniform": 0.0848617689011697,
+      "e1_bayesian": 0.25103493960950013,
+      "e2_lgbm": 0.3548352388186747,
+      "e3_factorized": 0.2022704169658895,
+      "e6_logistic": 0.10699763570476609
+    },
+    "detected_significant": true
+  },
+  "bias_injection_drift_switch": {
+    "overall_delta_vs_e0": -0.0018915913466595047,
+    "post_switch_last150_ens_logloss": 0.5413009345930639,
+    "post_switch_last150_e0_logloss": 0.5445678676637765,
+    "final_weights": {
+      "e0_uniform": 0.07139059660260966,
+      "e1_bayesian": 0.08605538498025098,
+      "e2_lgbm": 0.5319547046016796,
+      "e3_factorized": 0.07962018752442131,
+      "e6_logistic": 0.23097912629103856
+    },
+    "adapted_post_switch": true
+  },
+  "audit_pass": true
+}

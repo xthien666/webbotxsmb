@@ -1,0 +1,31 @@
+{
+  "minhngoc": {
+    "months_requested": 264,
+    "parsed_rows": 7905,
+    "min_date": "2005-01-01",
+    "max_date": "2026-12-01",
+    "errors": [],
+    "error_count": 0
+  },
+  "ingest": {
+    "total_draws": 7905,
+    "min_date": "2005-01-01",
+    "max_date": "2026-12-01",
+    "agreement_counts": {
+      "exact_3way": 7563,
+      "exact_2way": 275,
+      "mismatch": 67
+    },
+    "mismatch_count": 67,
+    "draws_path": "D:\\make a lot of money\\data\\processed\\draws.parquet",
+    "events_path": "D:\\make a lot of money\\data\\processed\\events.parquet"
+  },
+  "qa": {
+    "status": "PASS",
+    "issues": [],
+    "total_draws": 7905,
+    "missing_days": 100,
+    "missing_blocks": 23,
+    "qa_report_path": "D:\\make a lot of money\\data\\processed\\qa_report.md"
+  }
+}

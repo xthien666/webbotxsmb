@@ -1,0 +1,72 @@
+{
+  "last_observed_draw": "2026-12-01",
+  "predict_for_date": "2026-12-02",
+  "station": "bac_ninh",
+  "weekday": "Thứ tư",
+  "target": "gdb_last2",
+  "meta_mode": "eg",
+  "prior_prob": 0.01,
+  "live_weights": {
+    "e0_uniform": 0.16782,
+    "e1_bayesian": 0.16753,
+    "e2_lgbm": 0.1632,
+    "e3_factorized": 0.16782,
+    "e6_logistic": 0.16704,
+    "e7_cage_bayes": 0.16659
+  },
+  "confidence_score": 0.000286,
+  "preregistered_cov50_threshold": 0.001147,
+  "selective_verdict": "NHIEU_CAO_BO_QUA",
+  "top_10_ranked": [
+    {
+      "number": "39",
+      "prob": 0.010634,
+      "lift_vs_uniform": 1.0634
+    },
+    {
+      "number": "40",
+      "prob": 0.010414,
+      "lift_vs_uniform": 1.0414
+    },
+    {
+      "number": "44",
+      "prob": 0.010403,
+      "lift_vs_uniform": 1.0403
+    },
+    {
+      "number": "04",
+      "prob": 0.010367,
+      "lift_vs_uniform": 1.0367
+    },
+    {
+      "number": "49",
+      "prob": 0.010332,
+      "lift_vs_uniform": 1.0332
+    },
+    {
+      "number": "59",
+      "prob": 0.010327,
+      "lift_vs_uniform": 1.0327
+    },
+    {
+      "number": "89",
+      "prob": 0.010284,
+      "lift_vs_uniform": 1.0284
+    },
+    {
+      "number": "20",
+      "prob": 0.010242,
+      "lift_vs_uniform": 1.0242
+    },
+    {
+      "number": "19",
+      "prob": 0.010217,
+      "lift_vs_uniform": 1.0217
+    },
+    {
+      "number": "12",
+      "prob": 0.010215,
+      "lift_vs_uniform": 1.0215
+    }
+  ]
+}

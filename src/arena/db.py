@@ -1,0 +1,232 @@
+"""SQLite persistence layer for XSMB AI Randomness Arena (data/arena.db)."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS agents (
+    agent_id TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    category TEXT NOT NULL,
+    sizing_rule TEXT NOT NULL,
+    event_trigger_code TEXT NOT NULL,
+    initial_cb REAL NOT NULL,
+    current_cb REAL NOT NULL,
+    peak_cb REAL NOT NULL,
+    max_drawdown REAL NOT NULL DEFAULT 0.0,
+    status TEXT NOT NULL DEFAULT 'ACTIVE',
+    bankrupt_date TEXT,
+    description TEXT NOT NULL,
+    weakness_note TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS daily_commitments (
+    draw_date TEXT PRIMARY KEY,
+    committed_at TEXT NOT NULL,
+    sha256_hash TEXT NOT NULL,
+    nonce TEXT NOT NULL,
+    status TEXT NOT NULL,
+    revealed_at TEXT,
+    payload_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS daily_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    draw_date TEXT NOT NULL,
+    event_code TEXT NOT NULL,
+    source_kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    affected_numbers_json TEXT NOT NULL,
+    severity REAL NOT NULL DEFAULT 1.0
+);
+CREATE INDEX IF NOT EXISTS idx_daily_events_date ON daily_events(draw_date);
+
+CREATE TABLE IF NOT EXISTS daily_allocations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    draw_date TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    target_kind TEXT NOT NULL,
+    number_str TEXT NOT NULL,
+    alloc_cb REAL NOT NULL,
+    hit_count INTEGER,
+    gross_return_cb REAL,
+    net_pnl_cb REAL,
+    prob_est REAL NOT NULL,
+    is_event_surge INTEGER NOT NULL DEFAULT 0,
+    event_tags TEXT NOT NULL DEFAULT '',
+    reasoning TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_alloc_date_agent ON daily_allocations(draw_date, agent_id);
+CREATE INDEX IF NOT EXISTS idx_alloc_date_num ON daily_allocations(draw_date, target_kind, number_str);
+
+CREATE TABLE IF NOT EXISTS daily_portfolio (
+    draw_date TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    target_kind TEXT NOT NULL DEFAULT 'lo2_nhay',
+    ending_cb REAL NOT NULL,
+    daily_pnl_cb REAL NOT NULL,
+    cumulative_roi REAL NOT NULL,
+    max_drawdown REAL NOT NULL,
+    v3_weight REAL NOT NULL,
+    delta_logloss_30d REAL NOT NULL,
+    paired_pvalue_all REAL NOT NULL,
+    lift_at_10_30d REAL NOT NULL,
+    hit_rate_30d REAL NOT NULL,
+    hit_rate_all REAL NOT NULL,
+    normal_hit_rate REAL NOT NULL,
+    event_hit_rate REAL NOT NULL,
+    event_days_count INTEGER NOT NULL DEFAULT 0,
+    event_vs_normal_p REAL NOT NULL DEFAULT 1.0,
+    referee_label TEXT NOT NULL,
+    PRIMARY KEY (draw_date, agent_id, target_kind)
+);
+CREATE INDEX IF NOT EXISTS idx_port_agent ON daily_portfolio(agent_id, target_kind, draw_date);
+
+CREATE TABLE IF NOT EXISTS daily_commentaries (
+    draw_date TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model_used TEXT NOT NULL,
+    headline TEXT NOT NULL,
+    summary_md TEXT NOT NULL,
+    highlights_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS custom_user_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    draw_date TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    title TEXT NOT NULL,
+    detail TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS daily_predicted_boards (
+    draw_date TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    station TEXT NOT NULL,
+    prizes_json TEXT NOT NULL,
+    heads_json TEXT NOT NULL,
+    highlighted_json TEXT NOT NULL,
+    summary_note TEXT NOT NULL,
+    PRIMARY KEY (draw_date, agent_id)
+);
+CREATE INDEX IF NOT EXISTS idx_pred_boards_date ON daily_predicted_boards(draw_date);
+"""
+
+
+def get_db_path(root: Path) -> Path:
+    return root / "data" / "arena.db"
+
+
+def connect_db(db_path: Path) -> sqlite3.Connection:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA foreign_keys=OFF;")
+    return conn
+
+
+def ensure_schema(conn: sqlite3.Connection) -> None:
+    conn.executescript(SCHEMA_SQL)
+    conn.commit()
+
+
+def init_db(db_path: Path, reset: bool = False) -> sqlite3.Connection:
+    if reset and db_path.exists():
+        db_path.unlink()
+    conn = connect_db(db_path)
+    ensure_schema(conn)
+    return conn
+
+
+def rows_to_dicts(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
+    return [dict(r) for r in rows]
+
+
+def get_latest_settled_date(conn: sqlite3.Connection, target_kind: str = "lo2_nhay") -> str | None:
+    row = conn.execute(
+        "SELECT MAX(draw_date) AS max_d FROM daily_portfolio WHERE target_kind = ?",
+        (target_kind,),
+    ).fetchone()
+    return str(row["max_d"]) if row and row["max_d"] else None
+
+
+def get_latest_commitment_date(conn: sqlite3.Connection) -> str | None:
+    row = conn.execute("SELECT MAX(draw_date) AS max_d FROM daily_commitments").fetchone()
+    return str(row["max_d"]) if row and row["max_d"] else None
+
+
+def fetch_leaderboard(conn: sqlite3.Connection, target_kind: str = "lo2_nhay") -> list[dict[str, Any]]:
+    latest_date = get_latest_settled_date(conn, target_kind=target_kind)
+    if not latest_date:
+        rows = conn.execute("SELECT * FROM agents ORDER BY current_cb DESC").fetchall()
+        out = []
+        for rank, r in enumerate(rows, start=1):
+            d = dict(r)
+            d["rank"] = rank
+            d["draw_date"] = None
+            d["ending_cb"] = d["current_cb"]
+            d["cumulative_roi"] = (d["current_cb"] - d["initial_cb"]) / max(d["initial_cb"], 1.0)
+            d["v3_weight"] = 1.0 / max(1, len(rows))
+            d["referee_label"] = "Chưa có dữ liệu"
+            out.append(d)
+        return out
+
+    sql = """
+    SELECT a.*, p.draw_date, p.ending_cb, p.daily_pnl_cb, p.cumulative_roi,
+           p.max_drawdown AS port_max_dd, p.v3_weight, p.delta_logloss_30d,
+           p.paired_pvalue_all, p.lift_at_10_30d, p.hit_rate_30d, p.hit_rate_all,
+           p.normal_hit_rate, p.event_hit_rate, p.event_days_count,
+           p.event_vs_normal_p, p.referee_label
+    FROM agents a
+    LEFT JOIN daily_portfolio p
+      ON a.agent_id = p.agent_id AND p.draw_date = ? AND p.target_kind = ?
+    ORDER BY COALESCE(p.ending_cb, a.current_cb) DESC, a.agent_id ASC
+    """
+    rows = conn.execute(sql, (latest_date, target_kind)).fetchall()
+    result: list[dict[str, Any]] = []
+    for idx, r in enumerate(rows, start=1):
+        d = dict(r)
+        d["rank"] = idx
+        d["ending_cb"] = float(d["ending_cb"] if d["ending_cb"] is not None else d["current_cb"])
+        d["daily_pnl_cb"] = float(d["daily_pnl_cb"] or 0.0)
+        d["cumulative_roi"] = float(
+            d["cumulative_roi"]
+            if d["cumulative_roi"] is not None
+            else (d["ending_cb"] - d["initial_cb"]) / max(d["initial_cb"], 1.0)
+        )
+        d["max_drawdown"] = float(d["port_max_dd"] if d["port_max_dd"] is not None else d["max_drawdown"])
+        d["v3_weight"] = float(d["v3_weight"] if d["v3_weight"] is not None else 0.0)
+        d["delta_logloss_30d"] = float(d["delta_logloss_30d"] or 0.0)
+        d["paired_pvalue_all"] = float(d["paired_pvalue_all"] if d["paired_pvalue_all"] is not None else 1.0)
+        d["lift_at_10_30d"] = float(d["lift_at_10_30d"] if d["lift_at_10_30d"] is not None else 1.0)
+        d["hit_rate_30d"] = float(d["hit_rate_30d"] or 0.0)
+        d["hit_rate_all"] = float(d["hit_rate_all"] or 0.0)
+        d["normal_hit_rate"] = float(d["normal_hit_rate"] or 0.0)
+        d["event_hit_rate"] = float(d["event_hit_rate"] or 0.0)
+        d["event_days_count"] = int(d["event_days_count"] or 0)
+        d["event_vs_normal_p"] = float(d["event_vs_normal_p"] if d["event_vs_normal_p"] is not None else 1.0)
+        d["referee_label"] = d["referee_label"] or "Chờ phiên đầu tiên"
+        result.append(d)
+    return result
+
+
+def fetch_daily_events(conn: sqlite3.Connection, draw_date: str) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT event_code, source_kind, title, detail, affected_numbers_json, severity "
+        "FROM daily_events WHERE draw_date = ? ORDER BY severity DESC, id ASC",
+        (draw_date,),
+    ).fetchall()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        d = dict(r)
+        d["affected_numbers"] = json.loads(d.pop("affected_numbers_json") or "[]")
+        out.append(d)
+    return out

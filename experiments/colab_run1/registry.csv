@@ -1,0 +1,5 @@
+timestamp,experiment_id,phase,target,history_start,eval_start,eval_end,eval_days,e0_logloss,ens_logloss,delta_vs_e0,paired_pvalue,perm_pvalue,ece,hit_at_5,hit_at_10,lift_at_10,notes
+2026-12-01T18:00:28,pha3_loto27_regime_b_2017plus_e4_e5,pha3_validation,loto27,2017-01-01,2022-01-01,2023-12-31,722,0.548544,0.548563,0.000019,0.77307,0.76762,0.004727,0.23823,0.23449,0.9867,"cfg=893edc74ea980a78;cal=True;cand=e4,e5"
+2026-12-01T18:02:46,pha3_loto27_full_2005plus_e4_e5,pha3_validation,loto27,2005-01-01,2022-01-01,2023-12-31,722,0.548544,0.548562,0.000017,0.78913,0.78311,0.004693,0.24100,0.23366,0.9832,"cfg=893edc74ea980a78;cal=True;cand=e4,e5"
+2026-12-01T18:05:26,pha3_gdb_last2_regime_b_2017plus_e4_e5,pha3_validation,gdb_last2,2017-01-01,2022-01-01,2023-12-31,722,0.056002,0.055992,-0.000010,0.34621,0.33933,0.000954,0.01025,0.01039,1.0388,"cfg=893edc74ea980a78;cal=True;cand=e4,e5"
+2026-12-01T18:07:56,pha3_gdb_last2_full_2005plus_e4_e5,pha3_validation,gdb_last2,2005-01-01,2022-01-01,2023-12-31,722,0.056002,0.055993,-0.000009,0.34566,0.34833,0.000716,0.01080,0.01094,1.0942,"cfg=893edc74ea980a78;cal=True;cand=e4,e5"

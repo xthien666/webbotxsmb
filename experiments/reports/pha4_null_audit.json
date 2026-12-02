@@ -1,0 +1,72 @@
+{
+  "null_runs": [
+    {
+      "run_id": 0,
+      "logloss_delta_vs_e0": 0.00013688543443124424,
+      "paired_pvalue": 0.9881138230885317,
+      "perm_pvalue": 0.9885057471264368,
+      "hit_at_10": 0.24328358750988935,
+      "final_w0": 0.45262933221996604
+    },
+    {
+      "run_id": 1,
+      "logloss_delta_vs_e0": 0.00012692667826930126,
+      "paired_pvalue": 0.9869993591058727,
+      "perm_pvalue": 0.9880059970014993,
+      "hit_at_10": 0.22942431191645707,
+      "final_w0": 0.49096811703357446
+    },
+    {
+      "run_id": 2,
+      "logloss_delta_vs_e0": 0.00012653284734776005,
+      "paired_pvalue": 0.9955105883142457,
+      "perm_pvalue": 0.9970014992503748,
+      "hit_at_10": 0.23176972823801326,
+      "final_w0": 0.4371293126003484
+    },
+    {
+      "run_id": 3,
+      "logloss_delta_vs_e0": 0.00010085493950895419,
+      "paired_pvalue": 0.9697657079448271,
+      "perm_pvalue": 0.968015992003998,
+      "hit_at_10": 0.23091684929978873,
+      "final_w0": 0.4271185135984058
+    },
+    {
+      "run_id": 4,
+      "logloss_delta_vs_e0": 7.77367661055628e-05,
+      "paired_pvalue": 0.8917895034227985,
+      "perm_pvalue": 0.8950524737631185,
+      "hit_at_10": 0.23688699869014052,
+      "final_w0": 0.38514642362454105
+    }
+  ],
+  "null_false_positives": 0,
+  "bias_injection_persistent": {
+    "logloss_delta_vs_e0": -0.0024745887346916406,
+    "paired_pvalue": 1.3727894872183264e-18,
+    "perm_pvalue": 0.0004997501249375312,
+    "hit_at_10": 0.34029851410625334,
+    "lift_at_10": 1.4318875736183683,
+    "final_weights": {
+      "e0_uniform": 0.057435614916437054,
+      "e1_bayesian": 0.4626336548619616,
+      "e2_lgbm": 0.07218957562540178,
+      "e3_factorized": 0.4077411545961995
+    },
+    "detected_significant": true
+  },
+  "bias_injection_drift_switch": {
+    "overall_delta_vs_e0": -0.0016027356458022668,
+    "post_switch_last150_ens_logloss": 0.542024461624092,
+    "post_switch_last150_e0_logloss": 0.5445678676637765,
+    "final_weights": {
+      "e0_uniform": 0.06058849187632549,
+      "e1_bayesian": 0.07303873354310926,
+      "e2_lgbm": 0.780592202864477,
+      "e3_factorized": 0.08578057171608831
+    },
+    "adapted_post_switch": true
+  },
+  "audit_pass": true
+}

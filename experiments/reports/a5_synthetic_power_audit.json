@@ -1,0 +1,216 @@
+{
+  "bias_lo2_head_plus8pct": {
+    "near_fair": {
+      "target": "lo2_nhay",
+      "payout_label": "near_fair:lo2_nhay",
+      "mode": "ev_kelly",
+      "eval_start": "2021-08-23",
+      "eval_end": "2026-01-08",
+      "eval_days": 1600,
+      "n_bet_days": 1600,
+      "n_bets": 16000,
+      "total_staked": 19.458168,
+      "total_profit": 1.074592,
+      "net_roi": 0.055225739070917844,
+      "roi_drop_top1pct": 0.016105659066942873,
+      "baseline_ev_fraction": -0.009999999999999985,
+      "avg_hits_per_bet": 0.2875625,
+      "observed_lift": 1.0650462962962963,
+      "break_even_lift": 1.01010101010101,
+      "permutation_p": 0.003992015968063872,
+      "max_drawdown": 0.06345226765039419,
+      "final_bankroll": 2.0745917122857542,
+      "stop_loss_triggered": false,
+      "power_alpha01_power80": {
+        "total_bets_ref": 16000.0,
+        "min_detectable_abs_edge": 0.012916900873307189,
+        "min_detectable_lift": 1.0478403736048416
+      }
+    },
+    "traditional": {
+      "target": "lo2_nhay",
+      "payout_label": "traditional:lo2_nhay",
+      "mode": "ev_kelly",
+      "eval_start": "2021-08-23",
+      "eval_end": "2026-01-08",
+      "eval_days": 1600,
+      "n_bet_days": 0,
+      "n_bets": 0,
+      "total_staked": 0.0,
+      "total_profit": 0.0,
+      "net_roi": 0.0,
+      "roi_drop_top1pct": 0.0,
+      "baseline_ev_fraction": -0.060869565217391244,
+      "avg_hits_per_bet": 0.0,
+      "observed_lift": 0.0,
+      "break_even_lift": 1.0648148148148147,
+      "permutation_p": 1.0,
+      "max_drawdown": 0.0,
+      "final_bankroll": 1.0,
+      "stop_loss_triggered": false,
+      "power_alpha01_power80": {
+        "total_bets_ref": 8000.0,
+        "min_detectable_abs_edge": 0.018267256398859906,
+        "min_detectable_lift": 1.0676565051809626
+      }
+    },
+    "detected_positive_roi": true
+  },
+  "bias_xien2_pair_1p5x": {
+    "near_fair": {
+      "target": "xien2",
+      "payout_label": "near_fair:xien2",
+      "mode": "ev_kelly",
+      "eval_start": "2023-04-15",
+      "eval_end": "2027-08-31",
+      "eval_days": 1600,
+      "n_bet_days": 1146,
+      "n_bets": 1674,
+      "total_staked": 1.548459,
+      "total_profit": 0.420238,
+      "net_roi": 0.27139133783399105,
+      "roi_drop_top1pct": 0.2416948460711107,
+      "baseline_ev_fraction": -0.0629506353474728,
+      "avg_hits_per_bet": 0.07467144563918758,
+      "observed_lift": 1.354693385163233,
+      "break_even_lift": 1.0671796361238832,
+      "permutation_p": 0.02000902755983393,
+      "max_drawdown": 0.06098513359558478,
+      "final_bankroll": 1.4202384311393392,
+      "stop_loss_triggered": false,
+      "power_alpha01_power80": {
+        "total_bets_ref": 1673.9999999999998,
+        "min_detectable_abs_edge": 0.0176704735107134,
+        "min_detectable_lift": 1.3205786813520974
+      }
+    },
+    "detected_positive_roi": false
+  },
+  "bias_de3_single_3x": {
+    "near_fair": {
+      "target": "de3",
+      "payout_label": "near_fair:de3",
+      "mode": "ev_kelly",
+      "eval_start": "2022-09-27",
+      "eval_end": "2028-03-18",
+      "eval_days": 2000,
+      "n_bet_days": 2000,
+      "n_bets": 2000,
+      "total_staked": 0.166825,
+      "total_profit": 0.153354,
+      "net_roi": 0.9192499850403751,
+      "roi_drop_top1pct": 0.35007560857585734,
+      "baseline_ev_fraction": -0.028000000000000025,
+      "avg_hits_per_bet": 0.002,
+      "observed_lift": 2.0,
+      "break_even_lift": 1.02880658436214,
+      "permutation_p": 0.16367265469061876,
+      "max_drawdown": 0.07274996861134686,
+      "final_bankroll": 1.1533542677518598,
+      "stop_loss_triggered": false,
+      "power_alpha01_power80": {
+        "total_bets_ref": 2000.0,
+        "min_detectable_abs_edge": 0.002238972112212242,
+        "min_detectable_lift": 3.238972112212242
+      }
+    },
+    "detected_positive_roi": false
+  },
+  "null_10_runs": {
+    "n_runs": 10,
+    "false_positives": 0,
+    "details": [
+      {
+        "run_id": 0,
+        "kelly_n_bets": 90,
+        "kelly_roi": -0.025745830626784,
+        "topk_roi_p1": -0.045163547894820556,
+        "topk_roi_p2": -0.028474945490095917,
+        "topk_perm_p": 1.0,
+        "false_positive": false
+      },
+      {
+        "run_id": 1,
+        "kelly_n_bets": 682,
+        "kelly_roi": 0.018579456131692103,
+        "topk_roi_p1": -0.01413047059633692,
+        "topk_roi_p2": -0.007534930026910432,
+        "topk_perm_p": 1.0,
+        "false_positive": false
+      },
+      {
+        "run_id": 2,
+        "kelly_n_bets": 1235,
+        "kelly_roi": -0.09403690355775303,
+        "topk_roi_p1": -0.016228535281884598,
+        "topk_roi_p2": 0.031061751313806694,
+        "topk_perm_p": 0.2285634067474448,
+        "false_positive": false
+      },
+      {
+        "run_id": 3,
+        "kelly_n_bets": 2171,
+        "kelly_roi": 0.055634552954423516,
+        "topk_roi_p1": -0.002785699249935053,
+        "topk_roi_p2": -0.016176641900880365,
+        "topk_perm_p": 1.0,
+        "false_positive": false
+      },
+      {
+        "run_id": 4,
+        "kelly_n_bets": 470,
+        "kelly_roi": -0.39306050293753175,
+        "topk_roi_p1": -0.024755616897834006,
+        "topk_roi_p2": -0.09625564134683245,
+        "topk_perm_p": 1.0,
+        "false_positive": false
+      },
+      {
+        "run_id": 5,
+        "kelly_n_bets": 3036,
+        "kelly_roi": -0.0769452327734265,
+        "topk_roi_p1": -0.02994586382115389,
+        "topk_roi_p2": -0.023356203219870014,
+        "topk_perm_p": 1.0,
+        "false_positive": false
+      },
+      {
+        "run_id": 6,
+        "kelly_n_bets": 1393,
+        "kelly_roi": -0.016765857180242694,
+        "topk_roi_p1": 0.01674920883730273,
+        "topk_roi_p2": -0.0026737870819175673,
+        "topk_perm_p": 0.43031008901293366,
+        "false_positive": false
+      },
+      {
+        "run_id": 7,
+        "kelly_n_bets": 1692,
+        "kelly_roi": 0.016534716095239634,
+        "topk_roi_p1": 0.035275805649268126,
+        "topk_roi_p2": -0.013143203605948162,
+        "topk_perm_p": 1.0,
+        "false_positive": false
+      },
+      {
+        "run_id": 8,
+        "kelly_n_bets": 966,
+        "kelly_roi": 0.007886107558358587,
+        "topk_roi_p1": -0.015660500328743766,
+        "topk_roi_p2": 0.004973764859609412,
+        "topk_perm_p": 1.0,
+        "false_positive": false
+      },
+      {
+        "run_id": 9,
+        "kelly_n_bets": 1675,
+        "kelly_roi": -0.0038695130949805835,
+        "topk_roi_p1": 0.014207286651922129,
+        "topk_roi_p2": -0.005661117999048093,
+        "topk_perm_p": 0.47958775339163096,
+        "false_positive": false
+      }
+    ]
+  },
+  "power_audit_pass": false
+}
