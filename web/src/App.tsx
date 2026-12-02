@@ -104,43 +104,85 @@ function SimpleMarkdown({ text }: { text: string }) {
   );
 }
 
+type TargetKind = "lo2_nhay" | "de2" | "de3";
+
+const TARGET_TABS: ReadonlyArray<[TargetKind, string]> = [
+  ["lo2_nhay", "Lô 2 số (00–99 · 27 ăn 99)"],
+  ["de2", "Đề 2 số (00–99 · 1 ăn 99)"],
+  ["de3", "3 càng Đề (000–999 · 1 ăn 972)"],
+];
+
 interface XsmbBoardProps {
   prizes: Record<string, string[]>;
   headsTable?: Record<string, string[]>;
   highlightNumbers?: string[];
+  highlightMode?: "lo2" | "de2_gdb" | "de3_gdb";
   compact?: boolean;
   showHeads?: boolean;
-  onNumberClick?: (num2: string) => void;
+  onNumberClick?: (num: string) => void;
 }
 
 function XsmbBoardTable({
   prizes,
   headsTable,
   highlightNumbers = [],
+  highlightMode = "lo2",
   compact = false,
   showHeads = true,
   onNumberClick,
 }: XsmbBoardProps) {
   const hlSet = new Set(highlightNumbers);
 
-  const renderPrizeVal = (val: string, idx: number) => {
+  const renderPrizeVal = (val: string, idx: number, isGdb = false) => {
     const tail2 = String(val).slice(-2).padStart(2, "0");
-    const isHl = hlSet.has(tail2);
+    const tail3 = String(val).slice(-3).padStart(3, "0");
+    const isHl =
+      highlightMode === "lo2"
+        ? hlSet.has(tail2)
+        : isGdb && (highlightMode === "de2_gdb" || highlightMode === "de3_gdb");
+    const clickVal = isGdb && highlightMode === "de3_gdb" ? tail3 : tail2;
+    const tipText =
+      highlightMode === "de2_gdb" && isGdb
+        ? `Số Đề 2 số (2 số cuối G.ĐB: ${tail2}) — bấm để tra cứu Chatbot`
+        : highlightMode === "de3_gdb" && isGdb
+        ? `Số 3 càng Đề (3 số cuối G.ĐB: ${tail3}) — bấm để tra cứu Chatbot`
+        : isHl
+        ? `Số Lô 2 số Bot chọn đánh (${tail2}) — bấm để tra cứu Chatbot`
+        : `Bấm để tra cứu số ${tail2}`;
+
     if (!onNumberClick && !isHl) {
       return <span key={idx}>{val}</span>;
     }
+
+    let content: React.ReactNode = val;
+    if (isGdb && highlightMode === "de2_gdb" && val.length >= 2) {
+      content = (
+        <>
+          <span style={{ opacity: 0.55 }}>{val.slice(0, -2)}</span>
+          <span style={{ textDecoration: "underline", fontWeight: 900 }}>{val.slice(-2)}</span>
+        </>
+      );
+    } else if (isGdb && highlightMode === "de3_gdb" && val.length >= 3) {
+      content = (
+        <>
+          <span style={{ opacity: 0.55 }}>{val.slice(0, -3)}</span>
+          <span style={{ textDecoration: "underline", fontWeight: 900 }}>{val.slice(-3)}</span>
+        </>
+      );
+    }
+
     return (
       <button
         key={idx}
         type="button"
         className={`prize-btn ${isHl ? "prize-hl" : ""}`}
-        title={isHl ? `Số Lô/Đề Bot chọn đánh (${tail2}) — bấm để tra cứu Chatbot` : `Bấm để tra cứu đuôi ${tail2}`}
+        title={tipText}
         onClick={(e) => {
           e.stopPropagation();
-          onNumberClick?.(tail2);
+          onNumberClick?.(clickVal);
         }}
       >
-        {val}
+        {content}
       </button>
     );
   };
@@ -150,7 +192,7 @@ function XsmbBoardTable({
       <tbody>
         <tr>
           <td className="tier-label">ĐB</td>
-          <td className="prize-gdb">{renderPrizeVal(prizes.gdb[0], 0)}</td>
+          <td className="prize-gdb">{renderPrizeVal(prizes.gdb[0], 0, true)}</td>
         </tr>
         <tr>
           <td className="tier-label">G.1</td>
@@ -251,18 +293,20 @@ export default function App() {
 
   // Arena Today, Predicted 27-Prize Boards & Leaderboard state
   const [todayData, setTodayData] = useState<any>(null);
+  const [todayTarget, setTodayTarget] = useState<TargetKind>("lo2_nhay");
   const [predBoards, setPredBoards] = useState<any>(null);
   const [selectedPredBotId, setSelectedPredBotId] = useState<string>("consensus_top_ai");
   const [predViewMode, setPredViewMode] = useState<"single" | "compare">("single");
   const [comparePreset, setComparePreset] = useState<"top4" | "top6" | "all11">("top4");
 
-  const [lbTarget, setLbTarget] = useState<"lo2_nhay" | "de2" | "de3">("lo2_nhay");
+  const [lbTarget, setLbTarget] = useState<TargetKind>("lo2_nhay");
   const [leaderboard, setLeaderboard] = useState<any>(null);
   const [equityData, setEquityData] = useState<any>(null);
   const [commentary, setCommentary] = useState<any>(null);
 
   // Interactive Bot Detail Modal state (when clicking any AI Bot in Leaderboard or Today)
   const [botDetail, setBotDetail] = useState<any>(null);
+  const [botDetailTarget, setBotDetailTarget] = useState<TargetKind>("lo2_nhay");
   const [botDetailOpen, setBotDetailOpen] = useState(false);
   const [botDetailLoading, setBotDetailLoading] = useState(false);
 
@@ -347,11 +391,12 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  async function openBotDetail(agentId: string) {
+  async function openBotDetail(agentId: string, target: TargetKind = "lo2_nhay") {
+    setBotDetailTarget(target);
     setBotDetailOpen(true);
     setBotDetailLoading(true);
     try {
-      const detail = await apiGet<any>(`/api/v1/arena/bot/${agentId}?history_days=15`);
+      const detail = await apiGet<any>(`/api/v1/arena/bot/${agentId}?target=${target}&history_days=15`);
       setBotDetail(detail);
     } catch (err) {
       console.error(err);
@@ -360,13 +405,19 @@ export default function App() {
     }
   }
 
+  async function handleTodayTargetChange(t: TargetKind) {
+    setTodayTarget(t);
+    const td = await apiGet<any>(`/api/v1/arena/today?target=${t}`);
+    setTodayData(td);
+  }
+
   async function handleDateChange(d: string) {
     setSelectedDate(d);
     const res = await apiGet<any>(`/api/v1/results/${d}`);
     setDrawResult(res);
   }
 
-  async function handleTargetChange(t: "lo2_nhay" | "de2" | "de3") {
+  async function handleTargetChange(t: TargetKind) {
     setLbTarget(t);
     const [lb, eq] = await Promise.all([
       apiGet<any>(`/api/v1/arena/leaderboard?target=${t}`),
@@ -404,7 +455,7 @@ export default function App() {
       setEvTitle("");
       setEvDetail("");
       const [td, pb] = await Promise.all([
-        apiGet<any>("/api/v1/arena/today"),
+        apiGet<any>(`/api/v1/arena/today?target=${todayTarget}`),
         apiGet<any>("/api/v1/arena/predicted-boards"),
       ]);
       setTodayData(td);
@@ -636,13 +687,29 @@ export default function App() {
                                 </div>
                               </div>
                               {activePredBoard.agent_id !== "consensus_top_ai" && (
-                                <button
-                                  type="button"
-                                  className="btn btn-sm"
-                                  onClick={() => openBotDetail(activePredBoard.agent_id)}
-                                >
-                                  Xem hôm nay đánh gì &amp; lịch sử →
-                                </button>
+                                <div style={{ display: "flex", gap: 4 }}>
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm"
+                                    onClick={() => openBotDetail(activePredBoard.agent_id, "lo2_nhay")}
+                                  >
+                                    Xem đánh Lô
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm"
+                                    onClick={() => openBotDetail(activePredBoard.agent_id, "de2")}
+                                  >
+                                    Xem đánh Đề
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm"
+                                    onClick={() => openBotDetail(activePredBoard.agent_id, "de3")}
+                                  >
+                                    Xem đánh 3 càng
+                                  </button>
+                                </div>
                               )}
                             </div>
 
@@ -792,10 +859,26 @@ export default function App() {
 
                   <section className="card">
                     <div className="card-head">
-                      <h2 className="card-title">
-                        Hôm nay 11 AI Bot chọn số gì ({todayData.draw_date}) — Bấm tên Bot để xem chi tiết, bấm số để tra cứu Chatbot
-                      </h2>
-                      <span className="badge badge-gray">Sắp theo hạng NAV (cb)</span>
+                      <div>
+                        <h2 className="card-title">
+                          Hôm nay 11 AI Bot chọn số gì ({todayData.draw_date}) — Tách riêng 3 mục Lô / Đề / 3 càng
+                        </h2>
+                        <div style={{ fontSize: 11.5, color: "#64748b", marginTop: 2 }}>
+                          Bấm tên Bot để xem chi tiết cách đánh &amp; lịch sử, bấm số để tra cứu Chatbot.
+                        </div>
+                      </div>
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+                        {TARGET_TABS.map(([k, lbl]) => (
+                          <button
+                            key={k}
+                            type="button"
+                            className={`btn btn-sm ${todayTarget === k ? "btn-primary" : ""}`}
+                            onClick={() => handleTodayTargetChange(k)}
+                          >
+                            {lbl}
+                          </button>
+                        ))}
+                      </div>
                     </div>
                     <div className="card-body" style={{ padding: 0, overflowX: "auto" }}>
                       {todayData.commitment?.picks_hidden ? (
@@ -809,111 +892,126 @@ export default function App() {
                             <tr>
                               <th className="text-center">#</th>
                               <th>AI Bot</th>
-                              <th className="text-right">Vốn (cb) / ROI</th>
-                              <th>Lô 2 số chọn hôm nay (kèm phân bổ cb)</th>
-                              <th className="text-center">Đề / 3C</th>
+                              <th className="text-right">
+                                {todayTarget === "lo2_nhay"
+                                  ? "Vốn Lô (cb) / ROI"
+                                  : todayTarget === "de2"
+                                  ? "Vốn Đề (cb) / ROI"
+                                  : "Vốn 3C (cb) / ROI"}
+                              </th>
+                              <th>
+                                {todayTarget === "lo2_nhay"
+                                  ? "Lô 2 số chọn hôm nay (00–99 · phân bổ cb)"
+                                  : todayTarget === "de2"
+                                  ? "Đề 2 số G.ĐB chọn hôm nay (00–99 · phân bổ cb)"
+                                  : "3 càng Đề G.ĐB chọn hôm nay (000–999 · phân bổ cb)"}
+                              </th>
                               <th className="text-right">Trúng 30d</th>
-                              <th>Trọng tài v3</th>
+                              <th>Đánh giá / Trọng tài v3</th>
                             </tr>
                           </thead>
                           <tbody>
-                            {(todayData.bots || []).map((b: any) => (
-                              <tr
-                                key={b.agent_id}
-                                className="clickable-row"
-                                onClick={() => openBotDetail(b.agent_id)}
-                              >
-                                <td className="text-center">
-                                  <b>#{b.rank}</b>
-                                </td>
-                                <td>
-                                  <button
-                                    type="button"
-                                    className="bot-link-btn"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      openBotDetail(b.agent_id);
-                                    }}
-                                  >
-                                    {b.display_name}
-                                  </button>
-                                  <div style={{ fontSize: 11, color: "#64748b" }}>
-                                    {b.category} · <span style={{ color: "#1d4ed8" }}>Xem chi tiết →</span>
-                                  </div>
-                                </td>
-                                <td className="text-right">
-                                  <div>{fmtCb(b.ending_cb)}</div>
-                                  <div className={b.cumulative_roi_pct >= 0 ? "pos" : "neg"}>
-                                    {b.cumulative_roi_pct >= 0 ? "+" : ""}
-                                    {b.cumulative_roi_pct.toFixed(1)}%
-                                  </div>
-                                </td>
-                                <td>
-                                  {b.status === "BANKRUPT" ? (
-                                    <span className="badge badge-red">ĐÃ CHÁY TÀI KHOẢN (0 cb)</span>
-                                  ) : b.lo2_picks.length === 0 ? (
-                                    <span className="badge badge-green">ĐỨNG NGOÀI (0 cb — EV ≤ 0)</span>
-                                  ) : (
-                                    <div>
-                                      {b.lo2_picks.map((p: any, pi: number) => (
-                                        <button
-                                          key={pi}
-                                          type="button"
-                                          className="num-pill"
-                                          title={p.reasoning}
-                                          onClick={(e) => {
-                                            e.stopPropagation();
-                                            sendChat(`Kiểm tra số ${p.number} hôm nay`);
-                                          }}
-                                        >
-                                          <span>{p.number}</span>
-                                          <span className="cb-sub">{fmtShortCb(p.alloc_cb)}</span>
-                                        </button>
-                                      ))}
-                                      {b.lo2_picks[0]?.event_tags && (
-                                        <div style={{ marginTop: 2 }}>
-                                          <span className="badge badge-amber">{b.lo2_picks[0].event_tags}</span>
-                                        </div>
-                                      )}
-                                    </div>
-                                  )}
-                                </td>
-                                <td className="text-center">
-                                  {b.de2_pick && (
+                            {(todayData.bots || []).map((b: any) => {
+                              const activeList: any[] =
+                                todayTarget === "lo2_nhay"
+                                  ? b.lo2_picks || []
+                                  : todayTarget === "de2"
+                                  ? b.de2_picks || []
+                                  : b.de3_picks || [];
+                              const isOutOfFunds =
+                                (todayTarget === "lo2_nhay" && b.status === "BANKRUPT") || b.ending_cb < 1000;
+                              return (
+                                <tr
+                                  key={b.agent_id}
+                                  className="clickable-row"
+                                  onClick={() => openBotDetail(b.agent_id, todayTarget)}
+                                >
+                                  <td className="text-center">
+                                    <b>#{b.rank}</b>
+                                  </td>
+                                  <td>
                                     <button
                                       type="button"
-                                      className="num-pill"
+                                      className="bot-link-btn"
                                       onClick={(e) => {
                                         e.stopPropagation();
-                                        sendChat(`Kiểm tra số ${b.de2_pick}`);
+                                        openBotDetail(b.agent_id, todayTarget);
                                       }}
                                     >
-                                      {b.de2_pick}
+                                      {b.display_name}
                                     </button>
-                                  )}
-                                  {b.de3_pick && (
-                                    <div style={{ fontSize: 11, color: "#64748b" }}>3C: {b.de3_pick}</div>
-                                  )}
-                                </td>
-                                <td className="text-right">{b.hit_rate_30d_pct.toFixed(1)}%</td>
-                                <td>
-                                  <span
-                                    className={`badge ${
-                                      b.status === "BANKRUPT"
-                                        ? "badge-red"
-                                        : b.agent_id === "bot_v4_kelly"
-                                        ? "badge-green"
-                                        : "badge-gray"
-                                    }`}
-                                  >
-                                    {b.referee_label}
-                                  </span>
-                                  <div style={{ fontSize: 11, color: "#64748b", marginTop: 2 }}>
-                                    w={b.v3_weight.toFixed(3)} · p={b.v3_pvalue.toFixed(3)}
-                                  </div>
-                                </td>
-                              </tr>
-                            ))}
+                                    <div style={{ fontSize: 11, color: "#64748b" }}>
+                                      {b.category} · <span style={{ color: "#1d4ed8" }}>Xem chi tiết →</span>
+                                    </div>
+                                  </td>
+                                  <td className="text-right">
+                                    <div>{fmtCb(b.ending_cb)}</div>
+                                    <div className={b.cumulative_roi_pct >= 0 ? "pos" : "neg"}>
+                                      {b.cumulative_roi_pct >= 0 ? "+" : ""}
+                                      {b.cumulative_roi_pct.toFixed(1)}%
+                                    </div>
+                                  </td>
+                                  <td>
+                                    {isOutOfFunds && activeList.every((p) => p.alloc_cb <= 0) ? (
+                                      <div>
+                                        <span className="badge badge-red">HẾT VỐN QUỸ NÀY (0 cb)</span>
+                                        {activeList.length > 0 && (
+                                          <span style={{ fontSize: 11.5, color: "#64748b", marginLeft: 6 }}>
+                                            Tham chiếu: <b>{activeList[0].number}</b>
+                                          </span>
+                                        )}
+                                      </div>
+                                    ) : activeList.length === 0 ? (
+                                      <span className="badge badge-green">ĐỨNG NGOÀI (0 cb — EV ≤ 0)</span>
+                                    ) : (
+                                      <div>
+                                        {activeList.map((p: any, pi: number) => (
+                                          <button
+                                            key={pi}
+                                            type="button"
+                                            className="num-pill"
+                                            title={p.reasoning}
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              sendChat(`Kiểm tra số ${p.number} hôm nay`);
+                                            }}
+                                          >
+                                            <span>{p.number}</span>
+                                            <span className="cb-sub">
+                                              {p.alloc_cb > 0 ? fmtShortCb(p.alloc_cb) : "0 cb"}
+                                            </span>
+                                          </button>
+                                        ))}
+                                        {todayTarget === "lo2_nhay" && activeList[0]?.event_tags && (
+                                          <div style={{ marginTop: 2 }}>
+                                            <span className="badge badge-amber">{activeList[0].event_tags}</span>
+                                          </div>
+                                        )}
+                                      </div>
+                                    )}
+                                  </td>
+                                  <td className="text-right">{b.hit_rate_30d_pct.toFixed(1)}%</td>
+                                  <td>
+                                    <span
+                                      className={`badge ${
+                                        isOutOfFunds
+                                          ? "badge-red"
+                                          : b.agent_id === "bot_v4_kelly" && todayTarget === "lo2_nhay"
+                                          ? "badge-green"
+                                          : "badge-gray"
+                                      }`}
+                                    >
+                                      {b.referee_label}
+                                    </span>
+                                    {todayTarget === "lo2_nhay" && (
+                                      <div style={{ fontSize: 11, color: "#64748b", marginTop: 2 }}>
+                                        w={b.v3_weight.toFixed(3)} · p={b.v3_pvalue.toFixed(3)}
+                                      </div>
+                                    )}
+                                  </td>
+                                </tr>
+                              );
+                            })}
                           </tbody>
                         </table>
                       )}
@@ -948,14 +1046,8 @@ export default function App() {
                       Bấm vào bất kỳ Bot AI nào bên dưới để xem <b>hôm nay đánh gì, đánh ra sao</b>, bảng dự đoán 27 giải &amp; lịch sử 15 kỳ gần nhất.
                     </div>
                   </div>
-                  <div style={{ display: "flex", gap: 4 }}>
-                    {(
-                      [
-                        ["lo2_nhay", "Lô 2 số (27→99 cb)"],
-                        ["de2", "Đề 2 số (1→99 cb)"],
-                        ["de3", "3 càng (1→972 cb)"],
-                      ] as const
-                    ).map(([k, lbl]) => (
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+                    {TARGET_TABS.map(([k, lbl]) => (
                       <button
                         key={k}
                         className={`btn btn-sm ${lbTarget === k ? "btn-primary" : ""}`}
@@ -985,7 +1077,7 @@ export default function App() {
                         <tr
                           key={a.agent_id}
                           className="clickable-row"
-                          onClick={() => openBotDetail(a.agent_id)}
+                          onClick={() => openBotDetail(a.agent_id, lbTarget)}
                         >
                           <td className="text-center">
                             <b>#{a.rank}</b>
@@ -996,13 +1088,25 @@ export default function App() {
                               className="bot-link-btn"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                openBotDetail(a.agent_id);
+                                openBotDetail(a.agent_id, lbTarget);
                               }}
                             >
                               {a.display_name}
                             </button>
                             <div style={{ fontSize: 11, color: "#64748b" }}>
-                              {a.sizing_rule} · <span style={{ color: "#1d4ed8", fontWeight: 600 }}>Xem đánh gì →</span>
+                              {lbTarget === "lo2_nhay"
+                                ? a.sizing_rule
+                                : lbTarget === "de2"
+                                ? "Đề 2 số: đều 1% gốc (100k cb · 1 ăn 99)"
+                                : "3 càng Đề: đều 0,5% gốc (50k cb · 1 ăn 972)"}{" "}
+                              ·{" "}
+                              <span style={{ color: "#1d4ed8", fontWeight: 600 }}>
+                                {lbTarget === "lo2_nhay"
+                                  ? "Xem đánh Lô →"
+                                  : lbTarget === "de2"
+                                  ? "Xem đánh Đề →"
+                                  : "Xem đánh 3 càng →"}
+                              </span>
                             </div>
                           </td>
                           <td className="text-right">{fmtCb(a.ending_cb)}</td>
@@ -1106,8 +1210,8 @@ export default function App() {
                     value={ruleSpec.payout_table}
                     onChange={(e) => setRuleSpec({ ...ruleSpec, payout_table: e.target.value })}
                   >
-                    <option value="near_fair">Bảng sát công bằng (27→99 / 1→99)</option>
-                    <option value="traditional">Bảng truyền thống (23→80 / 1→70)</option>
+                    <option value="near_fair">Bảng sát công bằng (Lô 27 ăn 99 · Đề 1 ăn 99)</option>
+                    <option value="traditional">Bảng truyền thống (Lô 23 ăn 80 · Đề 1 ăn 70)</option>
                   </select>
                   <input
                     className="input num"
@@ -1425,11 +1529,12 @@ export default function App() {
                       <h2 className="card-title" style={{ fontSize: 16 }}>
                         #{botDetail.profile.rank} {botDetail.profile.display_name}
                       </h2>
+                      <span className="badge badge-red">{botDetail.profile.target_title}</span>
                       <span
                         className={`badge ${
                           botDetail.profile.status === "BANKRUPT"
                             ? "badge-red"
-                            : botDetail.profile.agent_id === "bot_v4_kelly"
+                            : botDetail.profile.agent_id === "bot_v4_kelly" && botDetailTarget === "lo2_nhay"
                             ? "badge-green"
                             : "badge-blue"
                         }`}
@@ -1438,7 +1543,8 @@ export default function App() {
                       </span>
                     </div>
                     <div style={{ fontSize: 12, color: "#475569", marginTop: 2 }}>
-                      {botDetail.profile.category} · Luật đi vốn: <b>{botDetail.profile.sizing_rule}</b>
+                      {botDetail.profile.category} · Luật đi vốn ({botDetail.profile.target_short_name}):{" "}
+                      <b>{botDetail.profile.sizing_rule}</b>
                     </div>
                   </>
                 )}
@@ -1449,11 +1555,11 @@ export default function App() {
                     type="button"
                     className="btn btn-sm"
                     onClick={() => {
-                      const nums = (botDetail.today?.lo2_picks || []).map((p: any) => p.number).join(", ");
+                      const nums = (botDetail.today?.picks || []).map((p: any) => p.number).join(", ");
                       setBotDetailOpen(false);
                       sendChat(
                         nums
-                          ? `Đánh giá chi tiết ${botDetail.profile.display_name} và các số ${nums} hôm nay`
+                          ? `Đánh giá chi tiết ${botDetail.profile.display_name} mục ${botDetail.profile.target_short_name} với số ${nums} hôm nay`
                           : `Đánh giá hiệu suất ${botDetail.profile.display_name} trên bảng xếp hạng`
                       );
                     }}
@@ -1474,47 +1580,81 @@ export default function App() {
                 </div>
               ) : (
                 <>
-                  {/* KPI Summary */}
+                  {/* 3 SEPARATED PREDICTION MODE TABS INSIDE MODAL */}
+                  <div className="bot-switcher" style={{ marginBottom: 12 }}>
+                    {TARGET_TABS.map(([tk, lbl]) => {
+                      const ts = botDetail.targets_summary?.[tk];
+                      const isActive = botDetail.active_target === tk;
+                      return (
+                        <button
+                          key={tk}
+                          type="button"
+                          className={`bot-tab ${isActive ? "active" : ""}`}
+                          onClick={() => openBotDetail(botDetail.profile.agent_id, tk)}
+                        >
+                          <span>{lbl}</span>
+                          {ts && (
+                            <span className="tab-sub">
+                              #{ts.rank} ({ts.cumulative_roi_pct >= 0 ? "+" : ""}
+                              {ts.cumulative_roi_pct.toFixed(0)}%)
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* KPI Summary strictly for active target */}
                   <div className="kpi-grid">
                     <div className="kpi-box">
-                      <div className="kpi-label">Tài sản Lô (từ 10M cb)</div>
+                      <div className="kpi-label">{botDetail.profile.asset_label}</div>
                       <div className="kpi-val">{fmtCb(botDetail.profile.ending_cb)}</div>
                       <div className={botDetail.profile.cumulative_roi_pct >= 0 ? "pos" : "neg"} style={{ fontSize: 12 }}>
                         {botDetail.profile.cumulative_roi_pct >= 0 ? "+" : ""}
-                        {botDetail.profile.cumulative_roi_pct.toFixed(2)}%
+                        {botDetail.profile.cumulative_roi_pct.toFixed(2)}% (Hạng #{botDetail.profile.rank})
                       </div>
                     </div>
                     <div className="kpi-box">
-                      <div className="kpi-label">Max Drawdown</div>
+                      <div className="kpi-label">Max Drawdown ({botDetail.profile.target_short_name})</div>
                       <div className="kpi-val">{botDetail.profile.max_drawdown_pct.toFixed(2)}%</div>
-                      <div style={{ fontSize: 11.5, color: "#64748b" }}>
-                        Đề: {botDetail.profile.de2_roi_pct >= 0 ? "+" : ""}
-                        {botDetail.profile.de2_roi_pct.toFixed(1)}% · 3C: {botDetail.profile.de3_roi_pct >= 0 ? "+" : ""}
-                        {botDetail.profile.de3_roi_pct.toFixed(1)}%
-                      </div>
+                      <div style={{ fontSize: 11.5, color: "#64748b" }}>{botDetail.profile.payout_label}</div>
                     </div>
                     <div className="kpi-box">
                       <div className="kpi-label">Tỷ lệ trúng 30d / Tổng</div>
                       <div className="kpi-val">
                         {botDetail.profile.hit_rate_30d_pct.toFixed(1)}% / {botDetail.profile.hit_rate_all_pct.toFixed(1)}%
                       </div>
-                      <div style={{ fontSize: 11.5, color: "#64748b" }}>Chuẩn nền Tier-WOR: 23,82%</div>
+                      <div style={{ fontSize: 11.5, color: "#64748b" }}>{botDetail.profile.baseline_note}</div>
                     </div>
-                    <div className="kpi-box">
-                      <div className="kpi-label">Ngày thường vs. Sự kiện</div>
-                      <div className="kpi-val">
-                        {botDetail.profile.normal_hit_rate_pct.toFixed(1)}% vs.{" "}
-                        {botDetail.profile.event_days_count > 0 ? `${botDetail.profile.event_hit_rate_pct.toFixed(1)}%` : "—"}
+                    {botDetail.active_target === "lo2_nhay" ? (
+                      <>
+                        <div className="kpi-box">
+                          <div className="kpi-label">Ngày thường vs. Sự kiện</div>
+                          <div className="kpi-val">
+                            {botDetail.profile.normal_hit_rate_pct.toFixed(1)}% vs.{" "}
+                            {botDetail.profile.event_days_count > 0 ? `${botDetail.profile.event_hit_rate_pct.toFixed(1)}%` : "—"}
+                          </div>
+                          <div style={{ fontSize: 11.5, color: "#64748b" }}>
+                            {botDetail.profile.event_days_count} ngày SK · Fisher p={botDetail.profile.event_vs_normal_p.toFixed(2)}
+                          </div>
+                        </div>
+                        <div className="kpi-box">
+                          <div className="kpi-label">Trọng tài v3 (w / p-value)</div>
+                          <div className="kpi-val">p = {botDetail.profile.paired_pvalue_all.toFixed(3)}</div>
+                          <div style={{ fontSize: 11.5, color: "#64748b" }}>Trọng số EG: {botDetail.profile.v3_weight.toFixed(3)}</div>
+                        </div>
+                      </>
+                    ) : (
+                      <div className="kpi-box">
+                        <div className="kpi-label">Phạm vi &amp; Cách xét trúng</div>
+                        <div className="kpi-val">
+                          {botDetail.active_target === "de2" ? "2 số cuối G.ĐB" : "3 số cuối G.ĐB"}
+                        </div>
+                        <div style={{ fontSize: 11.5, color: "#64748b" }}>
+                          {botDetail.active_target === "de2" ? "100 số (00–99) · 1 ăn 99" : "1.000 số (000–999) · 1 ăn 972"}
+                        </div>
                       </div>
-                      <div style={{ fontSize: 11.5, color: "#64748b" }}>
-                        {botDetail.profile.event_days_count} ngày SK · Fisher p={botDetail.profile.event_vs_normal_p.toFixed(2)}
-                      </div>
-                    </div>
-                    <div className="kpi-box">
-                      <div className="kpi-label">Trọng tài v3 (w / p-value)</div>
-                      <div className="kpi-val">p = {botDetail.profile.paired_pvalue_all.toFixed(3)}</div>
-                      <div style={{ fontSize: 11.5, color: "#64748b" }}>Trọng số EG: {botDetail.profile.v3_weight.toFixed(3)}</div>
-                    </div>
+                    )}
                   </div>
 
                   {/* Strategy & Scientific Note */}
@@ -1527,18 +1667,19 @@ export default function App() {
                     </div>
                   </div>
 
-                  {/* SECTION 1: TODAY'S EXACT BETS & HOW IT BETS */}
+                  {/* SECTION 1: TODAY'S EXACT BETS & HOW IT BETS (STRICTLY FOR ACTIVE TARGET) */}
                   <div className="card">
                     <div className="card-head">
                       <h3 className="card-title">
-                        1. Hôm nay đánh gì &amp; đánh ra sao ({botDetail.today.weekday_vi}, {botDetail.today.draw_date} · Đài{" "}
-                        {STATION_LABELS[botDetail.today.station] || botDetail.today.station})
+                        1. Hôm nay đánh {botDetail.today.target_short_name} gì &amp; đánh ra sao ({botDetail.today.weekday_vi},{" "}
+                        {botDetail.today.draw_date} · Đài {STATION_LABELS[botDetail.today.station] || botDetail.today.station})
                       </h3>
                       {botDetail.today.is_event_surge ? (
                         <span className="badge badge-amber">KÍCH HOẠT SỰ KIỆN: {botDetail.today.event_tags}</span>
                       ) : (
                         <span className="badge badge-gray">
-                          Tổng giải ngân Lô: {fmtCb(botDetail.today.total_alloc_cb)} ({botDetail.today.alloc_pct_of_nav}% NAV)
+                          Tổng giải ngân {botDetail.today.target_short_name}: {fmtCb(botDetail.today.total_alloc_cb)} (
+                          {botDetail.today.alloc_pct_of_nav}% NAV)
                         </span>
                       )}
                     </div>
@@ -1551,22 +1692,22 @@ export default function App() {
                       ) : (
                         <>
                           <div className="event-item" style={{ marginBottom: 10, background: "#fef2f2", borderColor: "#fecaca" }}>
-                            <b>Cách đánh hôm nay:</b> {botDetail.today.how_it_bets_today}
+                            <b>Cách đánh {botDetail.today.target_short_name} hôm nay:</b> {botDetail.today.how_it_bets_today}
                           </div>
 
-                          {botDetail.today.lo2_picks.length > 0 ? (
+                          {(botDetail.today.picks || []).length > 0 ? (
                             <table className="data-table">
                               <thead>
                                 <tr>
-                                  <th className="text-center">Số Lô</th>
+                                  <th className="text-center">{botDetail.today.number_col_label}</th>
                                   <th className="text-right">Phân bổ (cb)</th>
-                                  <th className="text-right">% Vốn NAV</th>
+                                  <th className="text-right">% Quỹ {botDetail.today.target_short_name}</th>
                                   <th className="text-right">P(ước lượng)</th>
                                   <th>Lý do Bot chọn số này</th>
                                 </tr>
                               </thead>
                               <tbody>
-                                {botDetail.today.lo2_picks.map((p: any, idx: number) => (
+                                {(botDetail.today.picks || []).map((p: any, idx: number) => (
                                   <tr key={idx}>
                                     <td className="text-center">
                                       <button
@@ -1584,7 +1725,11 @@ export default function App() {
                                       <b>{fmtCb(p.alloc_cb)}</b>
                                     </td>
                                     <td className="text-right">{p.pct_of_nav.toFixed(2)}%</td>
-                                    <td className="text-right">{(p.prob_est * 100).toFixed(2)}%</td>
+                                    <td className="text-right">
+                                      {botDetail.active_target === "de3"
+                                        ? `${(p.prob_est * 100).toFixed(2)}%`
+                                        : `${(p.prob_est * 100).toFixed(2)}%`}
+                                    </td>
                                     <td>{p.reasoning}</td>
                                   </tr>
                                 ))}
@@ -1592,61 +1737,72 @@ export default function App() {
                             </table>
                           ) : (
                             <div style={{ fontSize: 13, color: "#475569" }}>
-                              Không phát sinh lệnh giải ngân Lô 2 số cho kỳ {botDetail.today.draw_date}.
+                              Không phát sinh lệnh giải ngân {botDetail.today.target_short_name} cho kỳ {botDetail.today.draw_date}.
                             </div>
                           )}
-
-                          <div style={{ marginTop: 8, fontSize: 12.5, color: "#334155" }}>
-                            <b>Dự đoán phụ:</b> Đề 2 số{" "}
-                            <span className="badge badge-red">{botDetail.today.de2_pick || "—"}</span> (100k cb mô phỏng) · 3 càng Đề{" "}
-                            <span className="badge badge-blue">{botDetail.today.de3_pick || "—"}</span> (50k cb mô phỏng)
-                          </div>
                         </>
                       )}
                     </div>
                   </div>
 
-                  {/* SECTION 2: THIS BOT'S FULL 27-PRIZE PREDICTED BOARD */}
+                  {/* SECTION 2: THIS BOT'S FULL 27-PRIZE PREDICTED BOARD (HIGHLIGHT MATCHES ACTIVE TARGET) */}
                   {!botDetail.today.picks_hidden && botDetail.today.predicted_board && (
                     <div className="card">
                       <div className="card-head">
                         <h3 className="card-title">
-                          2. Bảng Kết Quả Dự Đoán Đầy Đủ 27 Giải của {botDetail.profile.display_name} ({botDetail.today.draw_date})
+                          2. Bảng Kết Quả Dự Đoán 27 Giải của {botDetail.profile.display_name} ({botDetail.today.draw_date})
                         </h3>
-                        <span className="badge badge-red">Ô viền đỏ = Số Bot đánh</span>
+                        <span className="badge badge-red">
+                          {botDetail.active_target === "lo2_nhay"
+                            ? "Ô viền đỏ = Số Lô 2 số Bot đánh"
+                            : botDetail.active_target === "de2"
+                            ? "Ô viền đỏ = G.ĐB (gạch chân 2 số cuối đánh Đề)"
+                            : "Ô viền đỏ = G.ĐB (gạch chân 3 số cuối đánh 3 càng)"}
+                        </span>
                       </div>
                       <div className="card-body">
                         <XsmbBoardTable
                           prizes={botDetail.today.predicted_board.prizes}
                           headsTable={botDetail.today.predicted_board.heads_table}
                           highlightNumbers={botDetail.today.predicted_board.highlighted_lo2 || []}
+                          highlightMode={botDetail.today.predicted_board.highlight_mode || "lo2"}
                           compact
-                          onNumberClick={(num2) => {
+                          onNumberClick={(num) => {
                             setBotDetailOpen(false);
-                            sendChat(`Kiểm tra số ${num2} hôm nay`);
+                            sendChat(`Kiểm tra số ${num} hôm nay`);
                           }}
                         />
                       </div>
                     </div>
                   )}
 
-                  {/* SECTION 3: RECENT 15-DAY REAL SETTLED PERFORMANCE */}
+                  {/* SECTION 3: RECENT 15-DAY REAL SETTLED PERFORMANCE STRICTLY FOR ACTIVE TARGET */}
                   <div className="card" style={{ marginBottom: 0 }}>
                     <div className="card-head">
                       <h3 className="card-title">
-                        3. Thực chiến gần đây đánh ra sao ({botDetail.recent_history.length} kỳ đã xổ gần nhất)
+                        3. Thực chiến {botDetail.today.target_short_name} gần đây ({botDetail.recent_history.length} kỳ đã xổ gần nhất)
                       </h3>
-                      <span className="badge badge-green">Xanh = Trúng nháy · Xám = Trượt</span>
+                      <span className="badge badge-green">
+                        {botDetail.active_target === "lo2_nhay"
+                          ? "Xanh = Trúng nháy · Xám = Trượt"
+                          : "Xanh = Trúng G.ĐB · Xám = Trượt"}
+                      </span>
                     </div>
                     <div className="card-body" style={{ padding: 0, overflowX: "auto" }}>
                       <table className="data-table">
                         <thead>
                           <tr>
                             <th>Ngày quay</th>
-                            <th>Các số Lô đã đánh &amp; Kết quả nháy</th>
+                            <th>
+                              {botDetail.active_target === "lo2_nhay"
+                                ? "Các số Lô 2 số đã đánh & Kết quả nháy"
+                                : botDetail.active_target === "de2"
+                                ? "Số Đề 2 số G.ĐB đã đánh & Kết quả"
+                                : "Số 3 càng G.ĐB đã đánh & Kết quả"}
+                            </th>
                             <th className="text-right">Tổng đặt (cb)</th>
                             <th className="text-right">Lãi/Lỗ ngày</th>
-                            <th className="text-right">Vốn cuối kỳ</th>
+                            <th className="text-right">Vốn {botDetail.today.target_short_name} cuối kỳ</th>
                           </tr>
                         </thead>
                         <tbody>

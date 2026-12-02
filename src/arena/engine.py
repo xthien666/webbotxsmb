@@ -330,25 +330,63 @@ def seed_historical_arena(
                 max_dds[aid] = 1.0
                 bankrupt_dates[aid] = d_str
 
-            # Secondary de2 & de3 simulated benchmarks (flat 1% / 0.5% of initial_cb for clean comparison)
+            # Separate de2 (00-99, 1 ăn 99) & de3 (000-999, 1 ăn 972) portfolios (flat 1% / 0.5% of initial_cb)
             if aid != "bot_event_llm":
                 de2_num = int(dec["de2_pick"])
                 de2_hit = int(y_de2_t[de2_num] > 0.5)
                 de2_stake = min(de2_cb[aid], initial_cb * 0.01) if de2_cb[aid] >= 1_000.0 else 0.0
-                de2_pnl = de2_stake * (de2_hit * mult_de2 - 1.0)
+                de2_gross = de2_stake * de2_hit * mult_de2
+                de2_pnl = de2_gross - de2_stake
                 de2_cb[aid] = max(0.0, de2_cb[aid] + de2_pnl)
                 de2_peak[aid] = max(de2_peak[aid], de2_cb[aid])
                 de2_dd[aid] = max(de2_dd[aid], (de2_peak[aid] - de2_cb[aid]) / max(de2_peak[aid], 1e-9))
-                de2_hits_hist[aid].append(de2_hit)
+                if de2_stake > 0:
+                    de2_hits_hist[aid].append(de2_hit)
+                    if t >= n_total - 60:
+                        alloc_rows.append(
+                            (
+                                d_str,
+                                aid,
+                                "de2",
+                                dec["de2_pick"],
+                                round(de2_stake, 0),
+                                de2_hit,
+                                round(de2_gross, 0),
+                                round(de2_pnl, 0),
+                                0.01,
+                                int(dec["is_event_surge"]),
+                                str(dec["event_tags"]),
+                                f"Bạch thủ Đề 2 số (2 số cuối G.ĐB) theo trường phái {AGENT_CATALOG[idx_a].category}.",
+                            )
+                        )
 
                 de3_num = int(dec["de3_pick"])
                 de3_hit = int(y_de3_t[de3_num] > 0.5)
                 de3_stake = min(de3_cb[aid], initial_cb * 0.005) if de3_cb[aid] >= 1_000.0 else 0.0
-                de3_pnl = de3_stake * (de3_hit * mult_de3 - 1.0)
+                de3_gross = de3_stake * de3_hit * mult_de3
+                de3_pnl = de3_gross - de3_stake
                 de3_cb[aid] = max(0.0, de3_cb[aid] + de3_pnl)
                 de3_peak[aid] = max(de3_peak[aid], de3_cb[aid])
                 de3_dd[aid] = max(de3_dd[aid], (de3_peak[aid] - de3_cb[aid]) / max(de3_peak[aid], 1e-9))
-                de3_hits_hist[aid].append(de3_hit)
+                if de3_stake > 0:
+                    de3_hits_hist[aid].append(de3_hit)
+                    if t >= n_total - 60:
+                        alloc_rows.append(
+                            (
+                                d_str,
+                                aid,
+                                "de3",
+                                dec["de3_pick"],
+                                round(de3_stake, 0),
+                                de3_hit,
+                                round(de3_gross, 0),
+                                round(de3_pnl, 0),
+                                0.001,
+                                int(dec["is_event_surge"]),
+                                str(dec["event_tags"]),
+                                f"Bạch thủ 3 càng Đề (3 số cuối G.ĐB) ghép lồng trăm + Đề {dec['de2_pick']}.",
+                            )
+                        )
             else:
                 de2_pnl = 0.0
                 de3_pnl = 0.0
@@ -401,11 +439,16 @@ def seed_historical_arena(
                 )
             )
 
-            # Save final-day secondary de2 & de3 leaderboard rows (and every 7 days for equity curve)
-            if t == n_total - 1 or (t - start_idx) % 7 == 0:
+            # Save daily de2 & de3 snapshots for last 30 days (for clean 15-day history) + weekly earlier (for equity curve)
+            if t >= n_total - 30 or (t - start_idx) % 7 == 0:
                 d2_hr = float(np.mean(de2_hits_hist[aid])) if de2_hits_hist[aid] else 0.0
                 d2_hr30 = float(np.mean(de2_hits_hist[aid][-30:])) if de2_hits_hist[aid] else 0.0
                 d2_roi = (de2_cb[aid] - initial_cb) / initial_cb
+                d2_lbl = (
+                    "Chờ phiên live đầu tiên"
+                    if aid == "bot_event_llm"
+                    else ("Hết vốn Đề (0 cb)" if de2_cb[aid] < 1_000.0 else "Đề 2 số (00–99 · 1 ăn 99)")
+                )
                 port_rows.append(
                     (
                         d_str,
@@ -425,13 +468,18 @@ def seed_historical_arena(
                         0.0,
                         0,
                         1.0,
-                        "Đề 2 số mô phỏng (1→99 cb)",
+                        d2_lbl,
                     )
                 )
 
                 d3_hr = float(np.mean(de3_hits_hist[aid])) if de3_hits_hist[aid] else 0.0
                 d3_hr30 = float(np.mean(de3_hits_hist[aid][-30:])) if de3_hits_hist[aid] else 0.0
                 d3_roi = (de3_cb[aid] - initial_cb) / initial_cb
+                d3_lbl = (
+                    "Chờ phiên live đầu tiên"
+                    if aid == "bot_event_llm"
+                    else ("Hết vốn 3 càng (0 cb)" if de3_cb[aid] < 1_000.0 else "3 càng Đề (000–999 · 1 ăn 972)")
+                )
                 port_rows.append(
                     (
                         d_str,
@@ -451,7 +499,7 @@ def seed_historical_arena(
                         0,
                         0,
                         1.0,
-                        "3 càng Đề mô phỏng (1→972 cb)",
+                        d3_lbl,
                     )
                 )
 
@@ -680,6 +728,11 @@ def commit_next_draw(
             (target_date, ev.event_code, ev.source_kind, ev.title, ev.detail, json.dumps(ev.affected_numbers, ensure_ascii=False), ev.severity),
         )
 
+    # Separate de2 & de3 bankrolls so each category allocates from its own portfolio
+    de2_lb_map = {r["agent_id"]: float(r["ending_cb"]) for r in fetch_leaderboard(conn, target_kind="de2")}
+    de3_lb_map = {r["agent_id"]: float(r["ending_cb"]) for r in fetch_leaderboard(conn, target_kind="de3")}
+    cat_map = {am.agent_id: am.category for am in AGENT_CATALOG}
+
     for aid in agent_ids:
         dec = decisions[aid]
         for al in dec["allocations"]:
@@ -702,24 +755,39 @@ def commit_next_draw(
                     str(al["reasoning"]),
                 ),
             )
-        # Also save secondary de2 & de3 picks (alloc_cb = 100k / 50k virtual)
-        conn.execute(
-            """
-            INSERT INTO daily_allocations (
-                draw_date, agent_id, target_kind, number_str, alloc_cb, hit_count,
-                gross_return_cb, net_pnl_cb, prob_est, is_event_surge, event_tags, reasoning
-            ) VALUES (?, ?, 'de2', ?, 100000, NULL, NULL, NULL, 0.01, ?, ?, ?)
-            """,
-            (target_date, aid, dec["de2_pick"], int(dec["is_event_surge"]), str(dec["event_tags"]), "Dự đoán phụ Đề 2 số"),
+        # Separate Đề 2 số (00-99, 1 ăn 99) allocation from its own portfolio
+        d2_nav = de2_lb_map.get(aid, initial_cb)
+        d2_stake = round(min(d2_nav, initial_cb * 0.01), 0) if d2_nav >= 1_000.0 else 0.0
+        d2_reason = (
+            f"Bạch thủ Đề 2 số (2 số cuối G.ĐB, 00–99) theo trường phái {cat_map[aid]} — vốn đều 1% gốc (tỷ lệ 1 ăn 99)."
+            if d2_stake > 0
+            else "Quỹ Đề 2 số đã cạn vốn (0 cb) — chỉ lưu số dự đoán tham chiếu."
         )
         conn.execute(
             """
             INSERT INTO daily_allocations (
                 draw_date, agent_id, target_kind, number_str, alloc_cb, hit_count,
                 gross_return_cb, net_pnl_cb, prob_est, is_event_surge, event_tags, reasoning
-            ) VALUES (?, ?, 'de3', ?, 50000, NULL, NULL, NULL, 0.001, ?, ?, ?)
+            ) VALUES (?, ?, 'de2', ?, ?, NULL, NULL, NULL, 0.01, ?, ?, ?)
             """,
-            (target_date, aid, dec["de3_pick"], int(dec["is_event_surge"]), str(dec["event_tags"]), "Dự đoán phụ 3 càng Đề"),
+            (target_date, aid, dec["de2_pick"], d2_stake, int(dec["is_event_surge"]), str(dec["event_tags"]), d2_reason),
+        )
+        # Separate 3 càng Đề (000-999, 1 ăn 972) allocation from its own portfolio
+        d3_nav = de3_lb_map.get(aid, initial_cb)
+        d3_stake = round(min(d3_nav, initial_cb * 0.005), 0) if d3_nav >= 1_000.0 else 0.0
+        d3_reason = (
+            f"Bạch thủ 3 càng Đề (3 số cuối G.ĐB, 000–999) ghép lồng trăm + Đề {dec['de2_pick']} — vốn đều 0,5% gốc (tỷ lệ 1 ăn 972)."
+            if d3_stake > 0
+            else "Quỹ 3 càng Đề đã cạn vốn (0 cb) — chỉ lưu số dự đoán tham chiếu."
+        )
+        conn.execute(
+            """
+            INSERT INTO daily_allocations (
+                draw_date, agent_id, target_kind, number_str, alloc_cb, hit_count,
+                gross_return_cb, net_pnl_cb, prob_est, is_event_surge, event_tags, reasoning
+            ) VALUES (?, ?, 'de3', ?, ?, NULL, NULL, NULL, 0.001, ?, ?, ?)
+            """,
+            (target_date, aid, dec["de3_pick"], d3_stake, int(dec["is_event_surge"]), str(dec["event_tags"]), d3_reason),
         )
 
     for aid in agent_ids:

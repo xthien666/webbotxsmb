@@ -209,7 +209,10 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
 
     # --- 3. Today's Picks, Active Events & Commit-Reveal ---
     @app.get("/api/v1/arena/today")
-    def arena_today(draw_date: str | None = None) -> dict[str, Any]:
+    def arena_today(
+        draw_date: str | None = None,
+        target: str = Query(default="lo2_nhay", pattern="^(lo2_nhay|de2|de3)$"),
+    ) -> dict[str, Any]:
         conn = connect_db(_ensure_db())
         target_date = draw_date or get_latest_commitment_date(conn)
         if not target_date:
@@ -223,8 +226,7 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
 
         pub = format_public_commitment(dict(c_row), visibility_mode=_vis_mode())
         events = fetch_daily_events(conn, target_date)
-        lb = fetch_leaderboard(conn, target_kind="lo2_nhay")
-        lb_map = {r["agent_id"]: r for r in lb}
+        lb = fetch_leaderboard(conn, target_kind=target)
 
         bots_view: list[dict[str, Any]] = []
         if not pub["picks_hidden"]:
@@ -249,6 +251,7 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
             for agent in lb:
                 aid = agent["agent_id"]
                 g = grouped.get(aid, {"lo2_nhay": [], "de2": [], "de3": []})
+                target_picks = g.get(target, [])
                 bots_view.append(
                     {
                         "rank": agent["rank"],
@@ -265,7 +268,10 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
                         "v3_pvalue": agent["paired_pvalue_all"],
                         "v3_weight": agent["v3_weight"],
                         "referee_label": agent["referee_label"],
+                        "active_picks": target_picks,
                         "lo2_picks": g["lo2_nhay"],
+                        "de2_picks": g["de2"],
+                        "de3_picks": g["de3"],
                         "de2_pick": g["de2"][0]["number"] if g["de2"] else None,
                         "de3_pick": g["de3"][0]["number"] if g["de3"] else None,
                     }
@@ -273,6 +279,7 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
         conn.close()
         return {
             "draw_date": target_date,
+            "target": target,
             "commitment": {k: v for k, v in pub.items() if k != "entries"},
             "events": events,
             "bots": bots_view if not pub["picks_hidden"] else None,
@@ -396,19 +403,71 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
     @app.get("/api/v1/arena/bot/{agent_id}")
     def arena_bot_detail(
         agent_id: str,
+        target: str = Query(default="lo2_nhay", pattern="^(lo2_nhay|de2|de3)$"),
         history_days: int = Query(default=15, ge=1, le=60),
     ) -> dict[str, Any]:
-        """Complete profile of one AI Bot: strategy, today's exact bets & 27-prize predicted board, and recent settled history."""
+        """Complete profile of one AI Bot strictly separated by target (lo2_nhay | de2 | de3)."""
         conn = connect_db(_ensure_db())
         ensure_schema(conn)
 
-        lb_lo = fetch_leaderboard(conn, target_kind="lo2_nhay")
-        lb_de2 = {r["agent_id"]: r for r in fetch_leaderboard(conn, target_kind="de2")}
-        lb_de3 = {r["agent_id"]: r for r in fetch_leaderboard(conn, target_kind="de3")}
-        agent = next((r for r in lb_lo if r["agent_id"] == agent_id), None)
+        target_meta_map = {
+            "lo2_nhay": {
+                "short_name": "Lô 2 số",
+                "title": "Lô 2 số (00–99 · 27 ăn 99)",
+                "payout_label": "Tỷ lệ 27 ăn 99/nháy (đủ 27 giải, 00–99)",
+                "number_col_label": "Số Lô (00–99)",
+                "baseline_prob_pct": 23.82,
+                "baseline_note": "Chuẩn nền Tier-WOR: 23,82%",
+                "asset_label": "Tài sản Lô 2 số (từ 10M cb)",
+                "sizing_note": None,  # uses agent's own sizing_rule
+            },
+            "de2": {
+                "short_name": "Đề 2 số",
+                "title": "Đề 2 số G.ĐB (00–99 · 1 ăn 99)",
+                "payout_label": "Tỷ lệ 1 ăn 99 (2 số cuối G.ĐB, 00–99)",
+                "number_col_label": "Số Đề G.ĐB (00–99)",
+                "baseline_prob_pct": 1.00,
+                "baseline_note": "Chuẩn nền Đề 2 số: 1,00% (1/100)",
+                "asset_label": "Tài sản Đề 2 số (từ 10M cb)",
+                "sizing_note": "Đánh đều 1% vốn gốc (100.000 cb/kỳ) vào bạch thủ Đề 2 số (1 ăn 99)",
+            },
+            "de3": {
+                "short_name": "3 càng Đề",
+                "title": "3 càng Đề G.ĐB (000–999 · 1 ăn 972)",
+                "payout_label": "Tỷ lệ 1 ăn 972 (3 số cuối G.ĐB, 000–999)",
+                "number_col_label": "Số 3 càng G.ĐB (000–999)",
+                "baseline_prob_pct": 0.10,
+                "baseline_note": "Chuẩn nền 3 càng Đề: 0,10% (1/1.000)",
+                "asset_label": "Tài sản 3 càng Đề (từ 10M cb)",
+                "sizing_note": "Đánh đều 0,5% vốn gốc (50.000 cb/kỳ) vào bạch thủ 3 càng G.ĐB (1 ăn 972)",
+            },
+        }
+        tmeta = target_meta_map[target]
+
+        lb_all_targets = {
+            tk: {r["agent_id"]: r for r in fetch_leaderboard(conn, target_kind=tk)}
+            for tk in ("lo2_nhay", "de2", "de3")
+        }
+        agent = lb_all_targets[target].get(agent_id)
         if not agent:
             conn.close()
             raise HTTPException(status_code=404, detail=f"Không tìm thấy AI Bot `{agent_id}`.")
+
+        targets_summary: dict[str, dict[str, Any]] = {}
+        for tk in ("lo2_nhay", "de2", "de3"):
+            r_tk = lb_all_targets[tk][agent_id]
+            targets_summary[tk] = {
+                "target": tk,
+                "short_name": target_meta_map[tk]["short_name"],
+                "title": target_meta_map[tk]["title"],
+                "rank": int(r_tk["rank"]),
+                "ending_cb": float(r_tk["ending_cb"]),
+                "cumulative_roi_pct": round(float(r_tk["cumulative_roi"]) * 100.0, 2),
+                "max_drawdown_pct": round(float(r_tk["max_drawdown"]) * 100.0, 2),
+                "hit_rate_30d_pct": round(float(r_tk["hit_rate_30d"]) * 100.0, 2),
+                "hit_rate_all_pct": round(float(r_tk["hit_rate_all"]) * 100.0, 2),
+                "referee_label": r_tk["referee_label"],
+            }
 
         target_date = get_latest_commitment_date(conn)
         c_row = (
@@ -422,6 +481,11 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
             "draw_date": target_date,
             "station": WEEKDAY_TO_STATION[datetime.strptime(target_date, "%Y-%m-%d").date().weekday()] if target_date else None,
             "weekday_vi": WEEKDAY_VI[datetime.strptime(target_date, "%Y-%m-%d").date().weekday()] if target_date else None,
+            "target_kind": target,
+            "target_short_name": tmeta["short_name"],
+            "target_title": tmeta["title"],
+            "payout_label": tmeta["payout_label"],
+            "number_col_label": tmeta["number_col_label"],
             "picks_hidden": bool(pub.get("picks_hidden")),
             "commitment_status": pub.get("status"),
             "sha256_hash": pub.get("sha256_hash"),
@@ -430,6 +494,7 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
             "is_event_surge": False,
             "event_tags": "",
             "how_it_bets_today": "",
+            "picks": [],
             "lo2_picks": [],
             "de2_pick": None,
             "de3_pick": None,
@@ -441,68 +506,91 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
                 "SELECT * FROM daily_allocations WHERE draw_date = ? AND agent_id = ? ORDER BY alloc_cb DESC",
                 (target_date, agent_id),
             ).fetchall()
-            lo2_p: list[dict[str, Any]] = []
-            de2_p: dict[str, Any] | None = None
-            de3_p: dict[str, Any] | None = None
             nav_cb = float(agent["ending_cb"])
+            by_kind: dict[str, list[dict[str, Any]]] = {"lo2_nhay": [], "de2": [], "de3": []}
             for a in a_rows:
-                item = {
-                    "number": a["number_str"],
-                    "alloc_cb": float(a["alloc_cb"]),
-                    "pct_of_nav": round((float(a["alloc_cb"]) / nav_cb * 100.0) if nav_cb > 0 else 0.0, 2),
-                    "prob_est": float(a["prob_est"]),
-                    "is_event_surge": bool(a["is_event_surge"]),
-                    "event_tags": a["event_tags"],
-                    "reasoning": a["reasoning"],
-                }
-                if a["target_kind"] == "lo2_nhay":
-                    lo2_p.append(item)
-                elif a["target_kind"] == "de2":
-                    de2_p = item
-                elif a["target_kind"] == "de3":
-                    de3_p = item
+                tk_row = str(a["target_kind"])
+                nav_for_kind = float(lb_all_targets.get(tk_row, {}).get(agent_id, {}).get("ending_cb", nav_cb))
+                by_kind.setdefault(tk_row, []).append(
+                    {
+                        "number": a["number_str"],
+                        "alloc_cb": float(a["alloc_cb"]),
+                        "pct_of_nav": round((float(a["alloc_cb"]) / nav_for_kind * 100.0) if nav_for_kind > 0 else 0.0, 2),
+                        "prob_est": float(a["prob_est"]),
+                        "is_event_surge": bool(a["is_event_surge"]),
+                        "event_tags": a["event_tags"],
+                        "reasoning": a["reasoning"],
+                    }
+                )
 
-            tot_cb = sum(x["alloc_cb"] for x in lo2_p)
+            active_picks = by_kind.get(target, [])
+            tot_cb = sum(x["alloc_cb"] for x in active_picks)
             pct_nav = round((tot_cb / nav_cb * 100.0) if nav_cb > 0 else 0.0, 2)
-            is_surge = any(x["is_event_surge"] for x in lo2_p)
-            ev_tags = lo2_p[0]["event_tags"] if lo2_p else ""
+            is_surge = any(x["is_event_surge"] for x in active_picks) and target == "lo2_nhay"
+            ev_tags = active_picks[0]["event_tags"] if (active_picks and target == "lo2_nhay") else ""
 
-            if agent["status"] == "BANKRUPT":
-                how_text = (
-                    f"Bot đã CHÁY TÀI KHOẢN (0 cb) từ ngày {agent.get('bankrupt_date') or 'trước đó'} "
-                    "nên bị loại khỏi sàn giải ngân. Chỉ còn lưu bảng dự đoán tham chiếu học thuật."
-                )
-            elif not lo2_p:
-                how_text = (
-                    f"Kỳ {target_date}, Bot áp dụng luật `{agent['sizing_rule']}` và quyết định ĐỨNG NGOÀI "
-                    "(0 cb) vì không tìm thấy cơ hội vượt ngưỡng EV dương."
-                )
+            if target == "lo2_nhay":
+                if agent["status"] == "BANKRUPT":
+                    how_text = (
+                        f"Quỹ Lô 2 số đã CHÁY TÀI KHOẢN (0 cb) từ ngày {agent.get('bankrupt_date') or 'trước đó'} "
+                        "nên không giải ngân thêm ở mục Lô 2 số."
+                    )
+                elif not active_picks:
+                    how_text = (
+                        f"Kỳ {target_date}, ở mục Lô 2 số (00–99 · tỷ lệ 27 ăn 99), Bot áp dụng luật `{agent['sizing_rule']}` "
+                        "và quyết định ĐỨNG NGOÀI (0 cb) vì không tìm thấy cơ hội vượt ngưỡng EV dương."
+                    )
+                else:
+                    surge_note = (
+                        f" Đang KÍCH HOẠT SỰ KIỆN ({ev_tags}) nên hệ thống tăng phân bổ vốn theo luật sự kiện."
+                        if is_surge
+                        else " Chạy ở chế độ ngày thường (không có sự kiện bùng nổ riêng)."
+                    )
+                    how_text = (
+                        f"Kỳ {target_date}, ở mục Lô 2 số (00–99 · tỷ lệ 27 ăn 99), Bot giải ngân tổng cộng "
+                        f"{tot_cb:,.0f} cb ({pct_nav:.2f}% vốn Lô NAV hiện tại) vào {len(active_picks)} số Lô theo luật: "
+                        f"{agent['sizing_rule']}.{surge_note}"
+                    )
+            elif target == "de2":
+                if tot_cb <= 0:
+                    how_text = (
+                        f"Kỳ {target_date}, quỹ Đề 2 số (00–99 · tỷ lệ 1 ăn 99) hiện còn {nav_cb:,.0f} cb — "
+                        "không giải ngân thêm, chỉ hiển thị số dự đoán G.ĐB tham chiếu."
+                    )
+                else:
+                    num_str = active_picks[0]["number"] if active_picks else "—"
+                    how_text = (
+                        f"Kỳ {target_date}, ở mục Đề 2 số G.ĐB (00–99 · tỷ lệ 1 ăn 99), Bot đánh bạch thủ số {num_str} "
+                        f"với mức vốn cố định {tot_cb:,.0f} cb ({pct_nav:.2f}% quỹ Đề hiện tại; trúng ăn 99× vốn đặt)."
+                    )
             else:
-                surge_note = (
-                    f" Đang KÍCH HOẠT SỰ KIỆN ({ev_tags}) nên hệ thống tăng tốc phân bổ vốn theo luật sự kiện."
-                    if is_surge
-                    else " Chạy ở chế độ ngày thường (không có sự kiện bùng nổ riêng)."
-                )
-                how_text = (
-                    f"Kỳ {target_date}, Bot giải ngân tổng cộng {tot_cb:,.0f} cb ({pct_nav:.2f}% vốn NAV hiện tại) "
-                    f"vào {len(lo2_p)} số Lô 2 số theo luật: {agent['sizing_rule']}.{surge_note} "
-                    f"Kèm dự đoán phụ Đề {de2_p['number'] if de2_p else '—'} (100k cb) và 3 càng {de3_p['number'] if de3_p else '—'} (50k cb)."
-                )
+                if tot_cb <= 0:
+                    how_text = (
+                        f"Kỳ {target_date}, quỹ 3 càng Đề (000–999 · tỷ lệ 1 ăn 972) đã cạn vốn ({nav_cb:,.0f} cb) — "
+                        "không giải ngân thêm, chỉ lưu số 3 càng G.ĐB tham chiếu."
+                    )
+                else:
+                    num_str = active_picks[0]["number"] if active_picks else "—"
+                    how_text = (
+                        f"Kỳ {target_date}, ở mục 3 càng Đề G.ĐB (000–999 · tỷ lệ 1 ăn 972), Bot đánh bạch thủ số {num_str} "
+                        f"với mức vốn cố định {tot_cb:,.0f} cb ({pct_nav:.2f}% quỹ 3 càng hiện tại; trúng ăn 972× vốn đặt)."
+                    )
 
             pb_row = conn.execute(
                 "SELECT * FROM daily_predicted_boards WHERE draw_date = ? AND agent_id = ?",
                 (target_date, agent_id),
             ).fetchone()
-            pb_obj = (
-                {
+            pb_obj = None
+            if pb_row:
+                hl_mode = "lo2" if target == "lo2_nhay" else ("de2_gdb" if target == "de2" else "de3_gdb")
+                pb_obj = {
                     "prizes": json.loads(pb_row["prizes_json"]),
                     "heads_table": json.loads(pb_row["heads_json"]),
-                    "highlighted_lo2": json.loads(pb_row["highlighted_json"]),
+                    "highlighted_lo2": json.loads(pb_row["highlighted_json"]) if target == "lo2_nhay" else [],
+                    "highlight_mode": hl_mode,
+                    "highlight_target_number": active_picks[0]["number"] if (active_picks and target != "lo2_nhay") else None,
                     "summary_note": pb_row["summary_note"],
                 }
-                if pb_row
-                else None
-            )
 
             today_info.update(
                 {
@@ -511,23 +599,24 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
                     "is_event_surge": is_surge,
                     "event_tags": ev_tags,
                     "how_it_bets_today": how_text,
-                    "lo2_picks": lo2_p,
-                    "de2_pick": de2_p["number"] if de2_p else None,
-                    "de3_pick": de3_p["number"] if de3_p else None,
+                    "picks": active_picks,
+                    "lo2_picks": by_kind["lo2_nhay"],
+                    "de2_pick": by_kind["de2"][0]["number"] if by_kind["de2"] else None,
+                    "de3_pick": by_kind["de3"][0]["number"] if by_kind["de3"] else None,
                     "predicted_board": pb_obj,
                 }
             )
 
-        # Recent settled daily performance (how the bot actually played over the last N settled draws)
+        # Recent settled daily performance STRICTLY for selected target (lo2_nhay | de2 | de3)
         port_rows = conn.execute(
             """
             SELECT draw_date, ending_cb, daily_pnl_cb, cumulative_roi, max_drawdown, hit_rate_30d, v3_weight
             FROM daily_portfolio
-            WHERE agent_id = ? AND target_kind = 'lo2_nhay'
+            WHERE agent_id = ? AND target_kind = ?
             ORDER BY draw_date DESC
             LIMIT ?
             """,
-            (agent_id, history_days),
+            (agent_id, target, history_days),
         ).fetchall()
         hist_dates = [r["draw_date"] for r in port_rows]
         hist_allocs_by_date: dict[str, list[dict[str, Any]]] = {}
@@ -537,10 +626,10 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
                 f"""
                 SELECT draw_date, number_str, alloc_cb, hit_count, gross_return_cb, net_pnl_cb, is_event_surge, event_tags, reasoning
                 FROM daily_allocations
-                WHERE agent_id = ? AND target_kind = 'lo2_nhay' AND draw_date IN ({placeholders})
+                WHERE agent_id = ? AND target_kind = ? AND draw_date IN ({placeholders})
                 ORDER BY draw_date DESC, alloc_cb DESC
                 """,
-                [agent_id, *hist_dates],
+                [agent_id, target, *hist_dates],
             ).fetchall()
             for r in ha_rows:
                 hist_allocs_by_date.setdefault(r["draw_date"], []).append(
@@ -575,20 +664,28 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
             )
         conn.close()
 
-        d2_row = lb_de2.get(agent_id, {})
-        d3_row = lb_de3.get(agent_id, {})
+        d2_row = lb_all_targets["de2"][agent_id]
+        d3_row = lb_all_targets["de3"][agent_id]
         return {
+            "active_target": target,
+            "targets_summary": targets_summary,
             "profile": {
-                "rank": agent["rank"],
+                "rank": int(agent["rank"]),
                 "agent_id": agent["agent_id"],
                 "display_name": agent["display_name"],
                 "category": agent["category"],
-                "sizing_rule": agent["sizing_rule"],
+                "sizing_rule": tmeta["sizing_note"] or agent["sizing_rule"],
                 "event_trigger_code": agent["event_trigger_code"],
-                "status": agent["status"],
-                "bankrupt_date": agent.get("bankrupt_date"),
+                "status": "BANKRUPT" if float(agent["ending_cb"]) < 1_000.0 else agent["status"],
+                "bankrupt_date": agent.get("bankrupt_date") if target == "lo2_nhay" else None,
                 "description": agent["description"],
                 "weakness_note": agent["weakness_note"],
+                "target_kind": target,
+                "target_short_name": tmeta["short_name"],
+                "target_title": tmeta["title"],
+                "asset_label": tmeta["asset_label"],
+                "payout_label": tmeta["payout_label"],
+                "baseline_note": tmeta["baseline_note"],
                 "initial_cb": float(agent["initial_cb"]),
                 "ending_cb": float(agent["ending_cb"]),
                 "cumulative_roi_pct": round(float(agent["cumulative_roi"]) * 100.0, 2),
