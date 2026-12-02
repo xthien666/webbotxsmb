@@ -16,7 +16,7 @@ from src.analysis.pair_bridge_scan import build_extended_bridge_features
 from src.arena.llm_service import GeminiRouter
 from src.evaluation.ev_backtest import run_ev_backtest
 from src.features.builder import build_feature_panel
-from src.strategy.ev_kelly import load_payout_tables
+from src.strategy.ev_kelly import PayoutSpec, load_payout_tables
 from src.targets.definitions import build_targets
 
 ALLOWED_FIELDS: dict[str, str] = {
@@ -72,7 +72,7 @@ class RuleCondition(BaseModel):
 class RuleSpec(BaseModel):
     name: str = Field(default="Quy tắc tùy chỉnh", max_length=120)
     target: Literal["lo2_nhay", "de2"] = "lo2_nhay"
-    payout_table: Literal["near_fair", "traditional"] = "near_fair"
+    payout_table: Literal["arena", "near_fair", "traditional"] = "arena"
     conditions: list[RuleCondition] = Field(default_factory=list, max_length=8)
     sort_by: str = "gap_loto"
     sort_desc: bool = True
@@ -165,8 +165,15 @@ def run_rule_backtest(root: Path, spec: RuleSpec, initial_cb: float = 10_000_000
         sort_vals = -sort_vals
 
     # Build score matrix p_mat for backtest + exact equity curve in cb
-    primary_tables, _ = load_payout_tables(root / "configs" / "payouts.yaml")
-    p_spec = primary_tables[spec.payout_table][spec.target]
+    if spec.payout_table == "arena":
+        p_spec = (
+            PayoutSpec("lo2_nhay", 27_000.0, 99_000.0, "count", "arena:lo2_27k_99k")
+            if spec.target == "lo2_nhay"
+            else PayoutSpec("de2", 1_000.0, 95_000.0, "binary", "arena:de2_1k_95k")
+        )
+    else:
+        primary_tables, _ = load_payout_tables(root / "configs" / "payouts.yaml")
+        p_spec = primary_tables[spec.payout_table][spec.target]
     mult = p_spec.payout_per_hit / p_spec.cost
 
     # Simulate clean flat 2% daily NAV allocation across up to max_picks_per_day eligible numbers

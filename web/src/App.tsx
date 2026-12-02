@@ -107,9 +107,9 @@ function SimpleMarkdown({ text }: { text: string }) {
 type TargetKind = "lo2_nhay" | "de2" | "de3";
 
 const TARGET_TABS: ReadonlyArray<[TargetKind, string]> = [
-  ["lo2_nhay", "Lô 2 số (00–99 · 27 ăn 99)"],
-  ["de2", "Đề 2 số (00–99 · 1 ăn 99)"],
-  ["de3", "3 càng Đề (000–999 · 1 ăn 972)"],
+  ["lo2_nhay", "Lô 2 số (00–99 · 27k ăn 99k)"],
+  ["de2", "Đề 2 số (00–99 · 1k ăn 95k)"],
+  ["de3", "3 càng Đề (000–999 · 1k ăn 900k)"],
 ];
 
 interface XsmbBoardProps {
@@ -321,7 +321,7 @@ export default function App() {
   const [ruleSpec, setRuleSpec] = useState<any>({
     name: "Lô gan >= 10 ngày, đuôi chẵn",
     target: "lo2_nhay",
-    payout_table: "near_fair",
+    payout_table: "arena",
     conditions: [
       { field: "gap_loto", op: "gte", value: 10 },
       { field: "is_even", op: "eq", value: 1 },
@@ -978,7 +978,11 @@ export default function App() {
                                           >
                                             <span>{p.number}</span>
                                             <span className="cb-sub">
-                                              {p.alloc_cb > 0 ? fmtShortCb(p.alloc_cb) : "0 cb"}
+                                              {todayTarget === "lo2_nhay" && p.points > 0
+                                                ? `${p.points}đ · ${fmtShortCb(p.alloc_cb)}`
+                                                : p.alloc_cb > 0
+                                                ? fmtShortCb(p.alloc_cb)
+                                                : "0 cb"}
                                             </span>
                                           </button>
                                         ))}
@@ -1097,8 +1101,8 @@ export default function App() {
                               {lbTarget === "lo2_nhay"
                                 ? a.sizing_rule
                                 : lbTarget === "de2"
-                                ? "Đề 2 số: đều 1% gốc (100k cb · 1 ăn 99)"
-                                : "3 càng Đề: đều 0,5% gốc (50k cb · 1 ăn 972)"}{" "}
+                                ? "Đề 2 số: đều 1% gốc (100k cb · 1k ăn 95k)"
+                                : "3 càng Đề: đều 0,5% gốc (50k cb · 1k ăn 900k)"}{" "}
                               ·{" "}
                               <span style={{ color: "#1d4ed8", fontWeight: 600 }}>
                                 {lbTarget === "lo2_nhay"
@@ -1210,6 +1214,7 @@ export default function App() {
                     value={ruleSpec.payout_table}
                     onChange={(e) => setRuleSpec({ ...ruleSpec, payout_table: e.target.value })}
                   >
+                    <option value="arena">Bảng Đấu Trường (Lô 27k ăn 99k · Đề 1k ăn 95k)</option>
                     <option value="near_fair">Bảng sát công bằng (Lô 27 ăn 99 · Đề 1 ăn 99)</option>
                     <option value="traditional">Bảng truyền thống (Lô 23 ăn 80 · Đề 1 ăn 70)</option>
                   </select>
@@ -1651,7 +1656,7 @@ export default function App() {
                           {botDetail.active_target === "de2" ? "2 số cuối G.ĐB" : "3 số cuối G.ĐB"}
                         </div>
                         <div style={{ fontSize: 11.5, color: "#64748b" }}>
-                          {botDetail.active_target === "de2" ? "100 số (00–99) · 1 ăn 99" : "1.000 số (000–999) · 1 ăn 972"}
+                          {botDetail.active_target === "de2" ? "100 số (00–99) · 1k ăn 95k" : "1.000 số (000–999) · 1k ăn 900k"}
                         </div>
                       </div>
                     )}
@@ -1723,6 +1728,11 @@ export default function App() {
                                     </td>
                                     <td className="text-right">
                                       <b>{fmtCb(p.alloc_cb)}</b>
+                                      {botDetail.active_target === "lo2_nhay" && p.points > 0 && (
+                                        <div style={{ fontSize: 11, color: "#64748b" }}>
+                                          {p.points} điểm (27k/đ)
+                                        </div>
+                                      )}
                                     </td>
                                     <td className="text-right">{p.pct_of_nav.toFixed(2)}%</td>
                                     <td className="text-right">

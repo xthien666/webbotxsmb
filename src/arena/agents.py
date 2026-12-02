@@ -144,6 +144,15 @@ def _scores_to_probs(scores: np.ndarray, prior: float = EXACT_LOTO27_PRIOR, stre
     return np.clip(p, 0.02, 0.85)
 
 
+# Official Arena payout & unit-stake constants (single source of truth)
+ARENA_LO2_POINT_CB = 27_000.0          # Lô 2 số: 1 điểm = 27.000 cb
+ARENA_LO2_WIN_PER_POINT_CB = 99_000.0  # Lô 2 số: trúng 1 nháy ăn 99.000 cb/điểm
+ARENA_DE2_UNIT_CB = 1_000.0            # Đề 2 số: đơn vị cược 1.000 cb
+ARENA_DE2_WIN_PER_UNIT_CB = 95_000.0   # Đề 2 số: 1.000 cb ăn 95.000 cb (1 ăn 95)
+ARENA_DE3_UNIT_CB = 1_000.0            # 3 càng Đề: đơn vị cược 1.000 cb
+ARENA_DE3_WIN_PER_UNIT_CB = 900_000.0  # 3 càng Đề: 1.000 cb ăn 900.000 cb (1 ăn 900)
+
+
 def _make_allocations(
     indices: np.ndarray,
     weights: np.ndarray,
@@ -154,21 +163,35 @@ def _make_allocations(
     event_tags: str,
     target_kind: str = "lo2_nhay",
 ) -> list[dict[str, Any]]:
-    if budget_cb < 1_000.0 or len(indices) == 0:
+    unit_cb = ARENA_LO2_POINT_CB if target_kind == "lo2_nhay" else ARENA_DE2_UNIT_CB
+    if budget_cb < unit_cb or len(indices) == 0:
         return []
     w = np.clip(np.asarray(weights, dtype=np.float64), 1e-6, None)
     w /= w.sum()
+
+    # Exact integer-unit apportionment (1 điểm Lô = 27.000 cb; Đề/3C = 1.000 cb)
+    total_units = int(budget_cb // unit_cb)
+    raw_units = total_units * w
+    alloc_units = np.floor(raw_units).astype(np.int64)
+    rem = total_units - int(alloc_units.sum())
+    if rem > 0:
+        frac = raw_units - alloc_units
+        order = np.lexsort((np.arange(len(indices)), -w, -frac))
+        for pos in order[:rem]:
+            alloc_units[int(pos)] += 1
+
     allocs: list[dict[str, Any]] = []
-    for k, wi in zip(indices, w):
-        k_int = int(k)
-        amt = round(float(budget_cb * wi), 0)
-        if amt < 500.0:
+    for k, u_cnt in zip(indices, alloc_units):
+        if int(u_cnt) <= 0:
             continue
+        k_int = int(k)
+        amt = float(int(u_cnt) * unit_cb)
         allocs.append(
             {
                 "target_kind": target_kind,
                 "number_str": f"{k_int:02d}" if target_kind != "de3" else f"{k_int:03d}",
                 "alloc_cb": amt,
+                "points": int(u_cnt) if target_kind == "lo2_nhay" else 0,
                 "prob_est": round(float(probs[k_int]), 6),
                 "is_event_surge": 1 if is_surge else 0,
                 "event_tags": event_tags,
@@ -451,14 +474,14 @@ class ArenaBotCouncil:
             "de3_pick": f"{int(meta_row.get('weekday', 0))}{int(top5[0]):02d}",
         }
 
-        # 8. bot_martingale (Risk-of-Ruin Demo — doubles stake after every net loss day!)
+        # 8. bot_martingale (Risk-of-Ruin Demo — doubles stake in integer Lô points after every net loss day!)
         s_mart = 0.4 * gap_z + 0.4 * ewma + 0.2 * st100
         p_mart = _scores_to_probs(s_mart, strength=0.045)
         top3 = np.argsort(s_mart)[::-1][:3]
         nav = _active_nav("bot_martingale")
-        base_unit = self.initial_cb * 0.01  # 100,000 cb base
+        base_unit = 3.0 * ARENA_LO2_POINT_CB  # 81,000 cb base (1 điểm = 27.000 cb / số × 3 số)
         desired = base_unit * (2.0 ** self.martingale_streak)
-        budget = min(nav, desired) if nav >= 10_000.0 else 0.0
+        budget = min(nav, desired) if nav >= ARENA_LO2_POINT_CB else 0.0
         surge_m = self.martingale_streak >= 2
         reasons = {
             int(k): f"Gấp thếp bậc {self.martingale_streak} (nhân {2**self.martingale_streak}× mức gốc sau {self.martingale_streak} kỳ lỗ)."
@@ -524,18 +547,20 @@ class ArenaBotCouncil:
         v4_allocs: list[dict[str, Any]] = []
         for ki, st_cb in zip(k_idx, k_stakes):
             ki_int = int(ki)
-            amt = round(float(st_cb), 0)
-            if amt < 500.0:
+            pts = int(float(st_cb) // ARENA_LO2_POINT_CB)
+            if pts < 1:
                 continue
+            amt = float(pts * ARENA_LO2_POINT_CB)
             v4_allocs.append(
                 {
                     "target_kind": "lo2_nhay",
                     "number_str": f"{ki_int:02d}",
                     "alloc_cb": amt,
+                    "points": pts,
                     "prob_est": round(float(p_v4[ki_int]), 6),
                     "is_event_surge": 1 if surge_v4 else 0,
                     "event_tags": "EVT_STATION_ANOMALY" if surge_v4 else "KELLY_EV_PASS",
-                    "reasoning": f"Cận dưới EV_LCB > 0 (dự báo {mu_e8[ki_int]:.4f} nháy vs nền 0.2700).",
+                    "reasoning": f"Cận dưới EV_LCB > 0 ({pts} điểm = {amt:,.0f} cb; dự báo {mu_e8[ki_int]:.4f} nháy vs nền 0.2700).",
                 }
             )
         v4_top_de2 = f"{int(np.argmax(mu_e8)):02d}"

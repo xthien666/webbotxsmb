@@ -15,6 +15,12 @@ from src.analysis.multiplicity_wor import EXACT_LO2_COUNT_MEAN
 from src.analysis.pair_bridge_scan import build_extended_bridge_features
 from src.arena.agents import (
     AGENT_CATALOG,
+    ARENA_DE2_UNIT_CB,
+    ARENA_DE2_WIN_PER_UNIT_CB,
+    ARENA_DE3_UNIT_CB,
+    ARENA_DE3_WIN_PER_UNIT_CB,
+    ARENA_LO2_POINT_CB,
+    ARENA_LO2_WIN_PER_POINT_CB,
     ArenaBotCouncil,
     synthesize_consensus_board,
     synthesize_predicted_27_board,
@@ -137,10 +143,10 @@ def seed_historical_arena(
     conn.commit()
 
     agent_ids = [am.agent_id for am in AGENT_CATALOG]
-    payout_lo2 = PayoutSpec("lo2_nhay", 27.0, 99.0, "count", "near_fair:lo2_nhay")
-    mult_lo2 = payout_lo2.payout_per_hit / payout_lo2.cost
-    mult_de2 = 99.0
-    mult_de3 = 972.0
+    payout_lo2 = PayoutSpec("lo2_nhay", ARENA_LO2_POINT_CB, ARENA_LO2_WIN_PER_POINT_CB, "count", "arena:lo2_27k_99k")
+    mult_lo2 = ARENA_LO2_WIN_PER_POINT_CB / ARENA_LO2_POINT_CB
+    mult_de2 = ARENA_DE2_WIN_PER_UNIT_CB / ARENA_DE2_UNIT_CB   # 95.0 (1.000 cb ăn 95.000 cb)
+    mult_de3 = ARENA_DE3_WIN_PER_UNIT_CB / ARENA_DE3_UNIT_CB   # 900.0 (1.000 cb ăn 900.000 cb)
 
     council = ArenaBotCouncil(initial_cb=initial_cb, payout_spec_lo2=payout_lo2)
     council.warmup(X, lo2_any, lo2_count, de3_onehot, meta, start_idx)
@@ -324,17 +330,18 @@ def seed_historical_arena(
             dd = (peaks[aid] - bankrolls[aid]) / max(peaks[aid], 1e-9)
             if dd > max_dds[aid]:
                 max_dds[aid] = dd
-            if statuses[aid] == "ACTIVE" and bankrolls[aid] < 10_000.0:
+            if statuses[aid] == "ACTIVE" and bankrolls[aid] < ARENA_LO2_POINT_CB:
                 statuses[aid] = "BANKRUPT"
                 bankrolls[aid] = 0.0
                 max_dds[aid] = 1.0
                 bankrupt_dates[aid] = d_str
 
-            # Separate de2 (00-99, 1 ăn 99) & de3 (000-999, 1 ăn 972) portfolios (flat 1% / 0.5% of initial_cb)
+            # Separate de2 (00-99, 1.000 cb ăn 95.000 cb) & de3 (000-999, 1.000 cb ăn 900.000 cb) portfolios
             if aid != "bot_event_llm":
                 de2_num = int(dec["de2_pick"])
                 de2_hit = int(y_de2_t[de2_num] > 0.5)
-                de2_stake = min(de2_cb[aid], initial_cb * 0.01) if de2_cb[aid] >= 1_000.0 else 0.0
+                de2_raw = min(de2_cb[aid], initial_cb * 0.01) if de2_cb[aid] >= ARENA_DE2_UNIT_CB else 0.0
+                de2_stake = float(int(de2_raw // ARENA_DE2_UNIT_CB) * ARENA_DE2_UNIT_CB)
                 de2_gross = de2_stake * de2_hit * mult_de2
                 de2_pnl = de2_gross - de2_stake
                 de2_cb[aid] = max(0.0, de2_cb[aid] + de2_pnl)
@@ -356,13 +363,14 @@ def seed_historical_arena(
                                 0.01,
                                 int(dec["is_event_surge"]),
                                 str(dec["event_tags"]),
-                                f"Bạch thủ Đề 2 số (2 số cuối G.ĐB) theo trường phái {AGENT_CATALOG[idx_a].category}.",
+                                f"Bạch thủ Đề 2 số (2 số cuối G.ĐB, 1.000 ăn 95.000 cb) theo trường phái {AGENT_CATALOG[idx_a].category}.",
                             )
                         )
 
                 de3_num = int(dec["de3_pick"])
                 de3_hit = int(y_de3_t[de3_num] > 0.5)
-                de3_stake = min(de3_cb[aid], initial_cb * 0.005) if de3_cb[aid] >= 1_000.0 else 0.0
+                de3_raw = min(de3_cb[aid], initial_cb * 0.005) if de3_cb[aid] >= ARENA_DE3_UNIT_CB else 0.0
+                de3_stake = float(int(de3_raw // ARENA_DE3_UNIT_CB) * ARENA_DE3_UNIT_CB)
                 de3_gross = de3_stake * de3_hit * mult_de3
                 de3_pnl = de3_gross - de3_stake
                 de3_cb[aid] = max(0.0, de3_cb[aid] + de3_pnl)
@@ -384,7 +392,7 @@ def seed_historical_arena(
                                 0.001,
                                 int(dec["is_event_surge"]),
                                 str(dec["event_tags"]),
-                                f"Bạch thủ 3 càng Đề (3 số cuối G.ĐB) ghép lồng trăm + Đề {dec['de2_pick']}.",
+                                f"Bạch thủ 3 càng Đề (3 số cuối G.ĐB, 1.000 ăn 900.000 cb) ghép lồng trăm + Đề {dec['de2_pick']}.",
                             )
                         )
             else:
@@ -447,7 +455,7 @@ def seed_historical_arena(
                 d2_lbl = (
                     "Chờ phiên live đầu tiên"
                     if aid == "bot_event_llm"
-                    else ("Hết vốn Đề (0 cb)" if de2_cb[aid] < 1_000.0 else "Đề 2 số (00–99 · 1 ăn 99)")
+                    else ("Hết vốn Đề (0 cb)" if de2_cb[aid] < ARENA_DE2_UNIT_CB else "Đề 2 số (00–99 · 1k ăn 95k)")
                 )
                 port_rows.append(
                     (
@@ -478,7 +486,7 @@ def seed_historical_arena(
                 d3_lbl = (
                     "Chờ phiên live đầu tiên"
                     if aid == "bot_event_llm"
-                    else ("Hết vốn 3 càng (0 cb)" if de3_cb[aid] < 1_000.0 else "3 càng Đề (000–999 · 1 ăn 972)")
+                    else ("Hết vốn 3 càng (0 cb)" if de3_cb[aid] < ARENA_DE3_UNIT_CB else "3 càng Đề (000–999 · 1k ăn 900k)")
                 )
                 port_rows.append(
                     (
@@ -755,11 +763,12 @@ def commit_next_draw(
                     str(al["reasoning"]),
                 ),
             )
-        # Separate Đề 2 số (00-99, 1 ăn 99) allocation from its own portfolio
+        # Separate Đề 2 số (00-99, 1.000 cb ăn 95.000 cb) allocation from its own portfolio
         d2_nav = de2_lb_map.get(aid, initial_cb)
-        d2_stake = round(min(d2_nav, initial_cb * 0.01), 0) if d2_nav >= 1_000.0 else 0.0
+        d2_raw = min(d2_nav, initial_cb * 0.01) if d2_nav >= ARENA_DE2_UNIT_CB else 0.0
+        d2_stake = float(int(d2_raw // ARENA_DE2_UNIT_CB) * ARENA_DE2_UNIT_CB)
         d2_reason = (
-            f"Bạch thủ Đề 2 số (2 số cuối G.ĐB, 00–99) theo trường phái {cat_map[aid]} — vốn đều 1% gốc (tỷ lệ 1 ăn 99)."
+            f"Bạch thủ Đề 2 số (2 số cuối G.ĐB, 00–99) theo trường phái {cat_map[aid]} — vốn đều 1% gốc (1.000 cb ăn 95.000 cb)."
             if d2_stake > 0
             else "Quỹ Đề 2 số đã cạn vốn (0 cb) — chỉ lưu số dự đoán tham chiếu."
         )
@@ -772,11 +781,12 @@ def commit_next_draw(
             """,
             (target_date, aid, dec["de2_pick"], d2_stake, int(dec["is_event_surge"]), str(dec["event_tags"]), d2_reason),
         )
-        # Separate 3 càng Đề (000-999, 1 ăn 972) allocation from its own portfolio
+        # Separate 3 càng Đề (000-999, 1.000 cb ăn 900.000 cb) allocation from its own portfolio
         d3_nav = de3_lb_map.get(aid, initial_cb)
-        d3_stake = round(min(d3_nav, initial_cb * 0.005), 0) if d3_nav >= 1_000.0 else 0.0
+        d3_raw = min(d3_nav, initial_cb * 0.005) if d3_nav >= ARENA_DE3_UNIT_CB else 0.0
+        d3_stake = float(int(d3_raw // ARENA_DE3_UNIT_CB) * ARENA_DE3_UNIT_CB)
         d3_reason = (
-            f"Bạch thủ 3 càng Đề (3 số cuối G.ĐB, 000–999) ghép lồng trăm + Đề {dec['de2_pick']} — vốn đều 0,5% gốc (tỷ lệ 1 ăn 972)."
+            f"Bạch thủ 3 càng Đề (3 số cuối G.ĐB, 000–999) ghép lồng trăm + Đề {dec['de2_pick']} — vốn đều 0,5% gốc (1.000 cb ăn 900.000 cb)."
             if d3_stake > 0
             else "Quỹ 3 càng Đề đã cạn vốn (0 cb) — chỉ lưu số dự đoán tham chiếu."
         )
@@ -876,7 +886,9 @@ def settle_draw(root: Path, draw_date: str, db_path: Path | None = None) -> dict
         conn.close()
         raise RuntimeError(f"SHA-256 verification FAILED for {draw_date}! Commitment tampered.")
 
-    mult_lo2 = 99.0 / 27.0
+    mult_lo2 = ARENA_LO2_WIN_PER_POINT_CB / ARENA_LO2_POINT_CB  # 99.000 / 27.000
+    mult_de2 = ARENA_DE2_WIN_PER_UNIT_CB / ARENA_DE2_UNIT_CB    # 95.000 / 1.000 = 95
+    mult_de3 = ARENA_DE3_WIN_PER_UNIT_CB / ARENA_DE3_UNIT_CB    # 900.000 / 1.000 = 900
     allocs = conn.execute("SELECT * FROM daily_allocations WHERE draw_date = ?", (draw_date,)).fetchall()
     pnl_by_agent: dict[str, float] = {}
     hits_by_agent: dict[str, list[int]] = {}
@@ -889,10 +901,10 @@ def settle_draw(root: Path, draw_date: str, db_path: Path | None = None) -> dict
             gross = float(al["alloc_cb"]) * hc * mult_lo2
         elif tk == "de2":
             hc = int(y_de2[num_i] > 0.5)
-            gross = float(al["alloc_cb"]) * hc * 99.0
+            gross = float(al["alloc_cb"]) * hc * mult_de2
         else:
             hc = int(y_de3[num_i] > 0.5)
-            gross = float(al["alloc_cb"]) * hc * 972.0
+            gross = float(al["alloc_cb"]) * hc * mult_de3
         net = gross - float(al["alloc_cb"])
         conn.execute(
             "UPDATE daily_allocations SET hit_count = ?, gross_return_cb = ?, net_pnl_cb = ? WHERE id = ?",

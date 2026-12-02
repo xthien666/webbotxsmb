@@ -240,6 +240,7 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
                     {
                         "number": a["number_str"],
                         "alloc_cb": float(a["alloc_cb"]),
+                        "points": int(round(float(a["alloc_cb"]) / 27_000.0)) if a["target_kind"] == "lo2_nhay" else 0,
                         "hit_count": a["hit_count"],
                         "net_pnl_cb": a["net_pnl_cb"],
                         "prob_est": float(a["prob_est"]),
@@ -413,8 +414,8 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
         target_meta_map = {
             "lo2_nhay": {
                 "short_name": "Lô 2 số",
-                "title": "Lô 2 số (00–99 · 27 ăn 99)",
-                "payout_label": "Tỷ lệ 27 ăn 99/nháy (đủ 27 giải, 00–99)",
+                "title": "Lô 2 số (00–99 · 27k ăn 99k)",
+                "payout_label": "1 điểm = 27.000 cb ăn 99.000 cb/nháy (đủ 27 giải, 00–99)",
                 "number_col_label": "Số Lô (00–99)",
                 "baseline_prob_pct": 23.82,
                 "baseline_note": "Chuẩn nền Tier-WOR: 23,82%",
@@ -423,23 +424,23 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
             },
             "de2": {
                 "short_name": "Đề 2 số",
-                "title": "Đề 2 số G.ĐB (00–99 · 1 ăn 99)",
-                "payout_label": "Tỷ lệ 1 ăn 99 (2 số cuối G.ĐB, 00–99)",
+                "title": "Đề 2 số G.ĐB (00–99 · 1k ăn 95k)",
+                "payout_label": "1.000 cb ăn 95.000 cb (2 số cuối G.ĐB, 00–99)",
                 "number_col_label": "Số Đề G.ĐB (00–99)",
                 "baseline_prob_pct": 1.00,
                 "baseline_note": "Chuẩn nền Đề 2 số: 1,00% (1/100)",
                 "asset_label": "Tài sản Đề 2 số (từ 10M cb)",
-                "sizing_note": "Đánh đều 1% vốn gốc (100.000 cb/kỳ) vào bạch thủ Đề 2 số (1 ăn 99)",
+                "sizing_note": "Đánh đều 1% vốn gốc (100.000 cb/kỳ) vào bạch thủ Đề 2 số (1.000 ăn 95.000 cb)",
             },
             "de3": {
                 "short_name": "3 càng Đề",
-                "title": "3 càng Đề G.ĐB (000–999 · 1 ăn 972)",
-                "payout_label": "Tỷ lệ 1 ăn 972 (3 số cuối G.ĐB, 000–999)",
+                "title": "3 càng Đề G.ĐB (000–999 · 1k ăn 900k)",
+                "payout_label": "1.000 cb ăn 900.000 cb (3 số cuối G.ĐB, 000–999)",
                 "number_col_label": "Số 3 càng G.ĐB (000–999)",
                 "baseline_prob_pct": 0.10,
                 "baseline_note": "Chuẩn nền 3 càng Đề: 0,10% (1/1.000)",
                 "asset_label": "Tài sản 3 càng Đề (từ 10M cb)",
-                "sizing_note": "Đánh đều 0,5% vốn gốc (50.000 cb/kỳ) vào bạch thủ 3 càng G.ĐB (1 ăn 972)",
+                "sizing_note": "Đánh đều 0,5% vốn gốc (50.000 cb/kỳ) vào bạch thủ 3 càng G.ĐB (1.000 ăn 900.000 cb)",
             },
         }
         tmeta = target_meta_map[target]
@@ -515,6 +516,7 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
                     {
                         "number": a["number_str"],
                         "alloc_cb": float(a["alloc_cb"]),
+                        "points": int(round(float(a["alloc_cb"]) / 27_000.0)) if tk_row == "lo2_nhay" else 0,
                         "pct_of_nav": round((float(a["alloc_cb"]) / nav_for_kind * 100.0) if nav_for_kind > 0 else 0.0, 2),
                         "prob_est": float(a["prob_est"]),
                         "is_event_surge": bool(a["is_event_surge"]),
@@ -525,6 +527,7 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
 
             active_picks = by_kind.get(target, [])
             tot_cb = sum(x["alloc_cb"] for x in active_picks)
+            tot_pts = sum(int(x.get("points", 0)) for x in active_picks)
             pct_nav = round((tot_cb / nav_cb * 100.0) if nav_cb > 0 else 0.0, 2)
             is_surge = any(x["is_event_surge"] for x in active_picks) and target == "lo2_nhay"
             ev_tags = active_picks[0]["event_tags"] if (active_picks and target == "lo2_nhay") else ""
@@ -537,7 +540,7 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
                     )
                 elif not active_picks:
                     how_text = (
-                        f"Kỳ {target_date}, ở mục Lô 2 số (00–99 · tỷ lệ 27 ăn 99), Bot áp dụng luật `{agent['sizing_rule']}` "
+                        f"Kỳ {target_date}, ở mục Lô 2 số (00–99 · 1 điểm = 27.000 cb ăn 99.000 cb/nháy), Bot áp dụng luật `{agent['sizing_rule']}` "
                         "và quyết định ĐỨNG NGOÀI (0 cb) vì không tìm thấy cơ hội vượt ngưỡng EV dương."
                     )
                 else:
@@ -547,33 +550,33 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
                         else " Chạy ở chế độ ngày thường (không có sự kiện bùng nổ riêng)."
                     )
                     how_text = (
-                        f"Kỳ {target_date}, ở mục Lô 2 số (00–99 · tỷ lệ 27 ăn 99), Bot giải ngân tổng cộng "
-                        f"{tot_cb:,.0f} cb ({pct_nav:.2f}% vốn Lô NAV hiện tại) vào {len(active_picks)} số Lô theo luật: "
+                        f"Kỳ {target_date}, ở mục Lô 2 số (00–99 · 1 điểm = 27.000 cb ăn 99.000 cb/nháy), Bot giải ngân tổng cộng "
+                        f"{tot_pts} điểm = {tot_cb:,.0f} cb ({pct_nav:.2f}% vốn Lô NAV hiện tại) vào {len(active_picks)} số Lô theo luật: "
                         f"{agent['sizing_rule']}.{surge_note}"
                     )
             elif target == "de2":
                 if tot_cb <= 0:
                     how_text = (
-                        f"Kỳ {target_date}, quỹ Đề 2 số (00–99 · tỷ lệ 1 ăn 99) hiện còn {nav_cb:,.0f} cb — "
+                        f"Kỳ {target_date}, quỹ Đề 2 số (00–99 · 1.000 cb ăn 95.000 cb) hiện còn {nav_cb:,.0f} cb — "
                         "không giải ngân thêm, chỉ hiển thị số dự đoán G.ĐB tham chiếu."
                     )
                 else:
                     num_str = active_picks[0]["number"] if active_picks else "—"
                     how_text = (
-                        f"Kỳ {target_date}, ở mục Đề 2 số G.ĐB (00–99 · tỷ lệ 1 ăn 99), Bot đánh bạch thủ số {num_str} "
-                        f"với mức vốn cố định {tot_cb:,.0f} cb ({pct_nav:.2f}% quỹ Đề hiện tại; trúng ăn 99× vốn đặt)."
+                        f"Kỳ {target_date}, ở mục Đề 2 số G.ĐB (00–99 · 1.000 cb ăn 95.000 cb), Bot đánh bạch thủ số {num_str} "
+                        f"với mức vốn cố định {tot_cb:,.0f} cb ({pct_nav:.2f}% quỹ Đề hiện tại; trúng ăn 95× = {tot_cb * 95:,.0f} cb)."
                     )
             else:
                 if tot_cb <= 0:
                     how_text = (
-                        f"Kỳ {target_date}, quỹ 3 càng Đề (000–999 · tỷ lệ 1 ăn 972) đã cạn vốn ({nav_cb:,.0f} cb) — "
+                        f"Kỳ {target_date}, quỹ 3 càng Đề (000–999 · 1.000 cb ăn 900.000 cb) đã cạn vốn ({nav_cb:,.0f} cb) — "
                         "không giải ngân thêm, chỉ lưu số 3 càng G.ĐB tham chiếu."
                     )
                 else:
                     num_str = active_picks[0]["number"] if active_picks else "—"
                     how_text = (
-                        f"Kỳ {target_date}, ở mục 3 càng Đề G.ĐB (000–999 · tỷ lệ 1 ăn 972), Bot đánh bạch thủ số {num_str} "
-                        f"với mức vốn cố định {tot_cb:,.0f} cb ({pct_nav:.2f}% quỹ 3 càng hiện tại; trúng ăn 972× vốn đặt)."
+                        f"Kỳ {target_date}, ở mục 3 càng Đề G.ĐB (000–999 · 1.000 cb ăn 900.000 cb), Bot đánh bạch thủ số {num_str} "
+                        f"với mức vốn cố định {tot_cb:,.0f} cb ({pct_nav:.2f}% quỹ 3 càng hiện tại; trúng ăn 900× = {tot_cb * 900:,.0f} cb)."
                     )
 
             pb_row = conn.execute(
