@@ -117,6 +117,32 @@ CREATE TABLE IF NOT EXISTS daily_predicted_boards (
     PRIMARY KEY (draw_date, agent_id)
 );
 CREATE INDEX IF NOT EXISTS idx_pred_boards_date ON daily_predicted_boards(draw_date);
+
+CREATE TABLE IF NOT EXISTS daily_bot_probs (
+    draw_date TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    probs_json TEXT NOT NULL,
+    logloss REAL,
+    hit_at_10 REAL,
+    PRIMARY KEY (draw_date, agent_id)
+);
+CREATE INDEX IF NOT EXISTS idx_bot_probs_agent ON daily_bot_probs(agent_id, draw_date);
+
+CREATE TABLE IF NOT EXISTS bot_runtime_state (
+    agent_id TEXT PRIMARY KEY,
+    updated_date TEXT NOT NULL,
+    state_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pipeline_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_at TEXT NOT NULL,
+    job_name TEXT NOT NULL,
+    draw_date TEXT,
+    status TEXT NOT NULL,
+    detail_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pipeline_runs_at ON pipeline_runs(run_at DESC);
 """
 
 
@@ -228,5 +254,70 @@ def fetch_daily_events(conn: sqlite3.Connection, draw_date: str) -> list[dict[st
     for r in rows:
         d = dict(r)
         d["affected_numbers"] = json.loads(d.pop("affected_numbers_json") or "[]")
+        out.append(d)
+    return out
+
+
+def save_bot_runtime_states(
+    conn: sqlite3.Connection,
+    updated_date: str,
+    states: dict[str, dict[str, Any]],
+) -> None:
+    """Persist per-bot stateful memory (multi-day frames, martingale streak, Meta-Bot #19 bandit weights)."""
+    ensure_schema(conn)
+    for aid, st in states.items():
+        conn.execute(
+            "INSERT OR REPLACE INTO bot_runtime_state (agent_id, updated_date, state_json) VALUES (?, ?, ?)",
+            (str(aid), str(updated_date), json.dumps(st, ensure_ascii=False)),
+        )
+
+
+def load_bot_runtime_states(conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:
+    ensure_schema(conn)
+    rows = conn.execute("SELECT agent_id, updated_date, state_json FROM bot_runtime_state").fetchall()
+    out: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        try:
+            data = json.loads(r["state_json"] or "{}")
+            if isinstance(data, dict):
+                data["_updated_date"] = str(r["updated_date"])
+                out[str(r["agent_id"])] = data
+        except json.JSONDecodeError:
+            continue
+    return out
+
+
+def record_pipeline_run(
+    conn: sqlite3.Connection,
+    job_name: str,
+    draw_date: str | None,
+    status: str,
+    detail: dict[str, Any],
+    run_at: str | None = None,
+) -> None:
+    from datetime import datetime
+
+    ensure_schema(conn)
+    ts = run_at or datetime.now().isoformat(timespec="seconds")
+    conn.execute(
+        "INSERT INTO pipeline_runs (run_at, job_name, draw_date, status, detail_json) VALUES (?, ?, ?, ?, ?)",
+        (ts, str(job_name), draw_date, str(status), json.dumps(detail, ensure_ascii=False)),
+    )
+    conn.commit()
+
+
+def fetch_pipeline_runs(conn: sqlite3.Connection, limit: int = 20) -> list[dict[str, Any]]:
+    ensure_schema(conn)
+    rows = conn.execute(
+        "SELECT id, run_at, job_name, draw_date, status, detail_json FROM pipeline_runs ORDER BY id DESC LIMIT ?",
+        (int(limit),),
+    ).fetchall()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        d = dict(r)
+        try:
+            d["detail"] = json.loads(d.pop("detail_json") or "{}")
+        except json.JSONDecodeError:
+            d["detail"] = {}
         out.append(d)
     return out

@@ -738,6 +738,9 @@ def cmd_youtube_crawl(args: argparse.Namespace) -> None:
 
     root = Path(args.root).resolve()
     script = root / "scripts" / "youtube" / "crawl_and_clean_7channels.py"
+    if args.self_test:
+        subprocess.run([sys.executable, str(script), "--self-test"], check=False)
+        return
     cmd = [
         sys.executable,
         str(script),
@@ -745,12 +748,61 @@ def cmd_youtube_crawl(args: argparse.Namespace) -> None:
         str(int(args.months)),
         "--max-videos",
         str(int(args.max_videos)),
-        "--delay",
-        str(float(args.delay)),
+        "--delay-min",
+        str(float(args.delay_min)),
+        "--delay-max",
+        str(float(args.delay_max)),
     ]
     if args.channels:
         cmd.extend(["--channels", str(args.channels)])
+    if args.prefer_ytdlp:
+        cmd.append("--prefer-ytdlp")
+    if args.cookies:
+        cmd.extend(["--cookies", str(args.cookies)])
+    if args.cookies_from_browser:
+        cmd.extend(["--cookies-from-browser", str(args.cookies_from_browser)])
     subprocess.run(cmd, check=False)
+
+
+def cmd_arena_auto_commit(args: argparse.Namespace) -> None:
+    from src.arena.automation import run_auto_commit
+
+    root = Path(args.root).resolve()
+    res = run_auto_commit(
+        root,
+        for_date=args.for_date,
+        fetch_external=not args.no_external,
+        force=bool(args.force),
+    )
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+
+
+def cmd_arena_auto_settle(args: argparse.Namespace) -> None:
+    from src.arena.automation import run_auto_settle
+
+    root = Path(args.root).resolve()
+    res = run_auto_settle(
+        root,
+        draw_date=args.date,
+        fetch_results=not args.no_fetch,
+        max_retries=int(args.retries),
+        retry_wait_sec=float(args.retry_wait),
+        auto_commit_next=not args.no_commit_next,
+        fetch_external_next=not args.no_external,
+    )
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+
+
+def cmd_arena_auto_daemon(args: argparse.Namespace) -> None:
+    from src.arena.automation import run_zero_touch_daemon
+
+    root = Path(args.root).resolve()
+    run_zero_touch_daemon(
+        root,
+        commit_hhmm=str(args.commit_time),
+        settle_hhmm=str(args.settle_time),
+        poll_seconds=int(args.poll_seconds),
+    )
 
 
 def main() -> None:
@@ -855,12 +907,38 @@ def main() -> None:
     pasv.add_argument("--reload", action="store_true")
     pasv.set_defaults(func=cmd_arena_serve)
 
-    pyc = sub.add_parser("youtube-crawl", help="Crawl & clean Vietnamese transcripts from the 7 YouTube XSMB persona channels")
+    pyc = sub.add_parser("youtube-crawl", help="Pipeline v3: Crawl & clean Vietnamese transcripts from the 7 YouTube XSMB persona channels")
     pyc.add_argument("--months", type=int, default=3)
     pyc.add_argument("--max-videos", type=int, default=120)
-    pyc.add_argument("--delay", type=float, default=1.0)
-    pyc.add_argument("--channels", default="", help="Optional comma-separated channel_keys to crawl")
+    pyc.add_argument("--delay-min", type=float, default=2.0)
+    pyc.add_argument("--delay-max", type=float, default=5.0)
+    pyc.add_argument("--channels", default="all", help="Comma-separated channel_keys or 'all'")
+    pyc.add_argument("--prefer-ytdlp", action="store_true")
+    pyc.add_argument("--cookies", default=None)
+    pyc.add_argument("--cookies-from-browser", default=None)
+    pyc.add_argument("--self-test", action="store_true")
     pyc.set_defaults(func=cmd_youtube_crawl)
+
+    paac = sub.add_parser("arena-auto-commit", help="Zero-Touch 17:00 idempotent auto-commit with pipeline audit log")
+    paac.add_argument("--for-date", default=None)
+    paac.add_argument("--no-external", action="store_true")
+    paac.add_argument("--force", action="store_true")
+    paac.set_defaults(func=cmd_arena_auto_commit)
+
+    paas = sub.add_parser("arena-auto-settle", help="Zero-Touch 18:35 auto-update XSMB + exact v3 settle + next commit")
+    paas.add_argument("--date", default=None)
+    paas.add_argument("--no-fetch", action="store_true")
+    paas.add_argument("--retries", type=int, default=3)
+    paas.add_argument("--retry-wait", type=float, default=20.0)
+    paas.add_argument("--no-commit-next", action="store_true")
+    paas.add_argument("--no-external", action="store_true")
+    paas.set_defaults(func=cmd_arena_auto_settle)
+
+    paad = sub.add_parser("arena-auto-daemon", help="Run built-in UTC+7 Zero-Touch daily scheduler daemon (17:00 commit / 18:35 settle)")
+    paad.add_argument("--commit-time", default="17:00")
+    paad.add_argument("--settle-time", default="18:35")
+    paad.add_argument("--poll-seconds", type=int, default=30)
+    paad.set_defaults(func=cmd_arena_auto_daemon)
 
     args = parser.parse_args()
     args.func(args)

@@ -1,7 +1,8 @@
-"""Unit tests for YouTube 7-Channel Few-Shot RAG corpus loading, anti-leakage retrieval, and Gemini/fallback parsing."""
+"""Unit tests for YouTube 7-Channel Few-Shot RAG corpus loading, anti-leakage retrieval, Gemini/fallback parsing, and Pipeline v3 cleaner."""
 
 from __future__ import annotations
 
+import importlib.util
 import json
 from pathlib import Path
 from typing import Any
@@ -118,3 +119,38 @@ def test_youtube_rag_live_parse_and_fallback() -> None:
     assert res_fb["picks"] == fallback
     assert res_fb["de2_pick"] == "64"
     assert res_fb["de3_pick"] == "364"
+
+
+def test_youtube_pipeline_v3_cleaner_and_vtt_parser() -> None:
+    root = Path(__file__).resolve().parents[1]
+    script_path = root / "scripts" / "youtube" / "crawl_and_clean_7channels.py"
+    spec = importlib.util.spec_from_file_location("crawl_v3", script_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    vtt_sample = (
+        "WEBVTT\nKind: captions\nLanguage: vi\n\n"
+        "00:00:01.000 --> 00:00:04.000\n"
+        "Chốt song thủ lô <00:00:02.000><c>1441</c> ngày mai\n\n"
+        "00:00:04.000 --> 00:00:07.000\n"
+        "Chốt song thủ lô 1441 ngày mai\n"
+        "và độc thủ lô hai bảy\n"
+    )
+    parsed = mod.parse_vtt_to_text(vtt_sample)
+    assert "WEBVTT" not in parsed and "-->" not in parsed
+    assert "1441" in parsed and "hai bảy" in parsed
+
+    norm = mod.normalize_vietnamese_transcript("hôm qua ăn lô 88, chốt cho ngày mai song thủ lô 1441 bạch thủ 27 xiên 2 14 27")
+    assert "14 41" in norm
+
+    session_type, events, preds = mod.extract_clean_deterministic(
+        "hoang_minh_bac",
+        "hôm qua ăn lô 88 hai nháy. chốt số cho ngày mai song thủ lô 1441, bạch thủ lô 27, đề chạm 4 bộ 14",
+    )
+    assert session_type in ("standard", "buoi_trua", "buoi_toi")
+    assert isinstance(events, dict)
+    assert "27" in preds["lo_bach_thu_ket"]
+    assert ["14", "41"] in preds["lo_song_thu"]
+    assert 4 in preds["de_cham"]
+    assert "88" not in preds["lo_bach_thu_ket"] and ["88", "88"] not in preds["lo_song_thu"]

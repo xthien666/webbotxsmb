@@ -13,6 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from src.arena.agents import AGENT_CATALOG
+from src.arena.automation import run_auto_commit, run_auto_settle
 from src.arena.chatbot import handle_chat_message, tool_lookup_number_picks
 from src.arena.commit_reveal import format_public_commitment, get_visibility_mode
 from src.arena.db import (
@@ -20,11 +21,13 @@ from src.arena.db import (
     ensure_schema,
     fetch_daily_events,
     fetch_leaderboard,
+    fetch_pipeline_runs,
     get_db_path,
     get_latest_commitment_date,
     get_latest_settled_date,
+    load_bot_runtime_states,
 )
-from src.arena.engine import commit_next_draw, seed_historical_arena
+from src.arena.engine import ALL_TARGET_KINDS, commit_next_draw, seed_historical_arena
 from src.arena.llm_service import GeminiRouter, load_env_config
 from src.arena.rule_dsl import (
     ALLOWED_FIELDS,
@@ -94,8 +97,8 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
 
     app = FastAPI(
         title="XSMB AI Randomness Arena API",
-        version="5.5.0",
-        description="Minimalist XSMB results board + 18-Bot Randomness Arena (11 Core + 7 YouTube Hybrid RAG) + SHA-256 Commit-Reveal + 21y Rule Lab + Quant Agent Chatbot",
+        version="6.0.0",
+        description="Minimalist XSMB results board + 19-Bot Randomness Arena (11 Core + 7 YouTube Hybrid RAG + 1 Self-Learning Meta-Bandit) across 5 independent wallets + SHA-256 Commit-Reveal + Zero-Touch Pipeline",
     )
     app.add_middleware(
         CORSMiddleware,
@@ -124,6 +127,7 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
             "total_draws_21y": int(len(draws)),
             "latest_draw_date": str(draws["draw_date"].iloc[-1]),
             "total_bots": len(AGENT_CATALOG),
+            "targets": list(ALL_TARGET_KINDS),
             "youtube_bots_count": sum(1 for a in AGENT_CATALOG if a.agent_id.startswith("bot_yt_")),
             "youtube_corpus_records": yt_stats["total_records"],
             "youtube_corpus": yt_stats["channels"],
@@ -165,7 +169,7 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
 
     # --- 2. Arena Leaderboard & Equity Curve ---
     @app.get("/api/v1/arena/leaderboard")
-    def arena_leaderboard(target: str = Query(default="lo2_nhay", pattern="^(lo2_nhay|de2|de3)$")) -> dict[str, Any]:
+    def arena_leaderboard(target: str = Query(default="lo2_nhay", pattern="^(lo2_nhay|de2|de3|de_dan|xien)$")) -> dict[str, Any]:
         conn = connect_db(_ensure_db())
         lb = fetch_leaderboard(conn, target_kind=target)
         latest_settled = get_latest_settled_date(conn, target_kind=target)
@@ -183,7 +187,7 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
     @app.get("/api/v1/arena/equity-curve")
     def arena_equity_curve(
         days: int = Query(default=180, ge=14, le=1000),
-        target: str = Query(default="lo2_nhay", pattern="^(lo2_nhay|de2|de3)$"),
+        target: str = Query(default="lo2_nhay", pattern="^(lo2_nhay|de2|de3|de_dan|xien)$"),
     ) -> dict[str, Any]:
         conn = connect_db(_ensure_db())
         rows = conn.execute(
@@ -218,7 +222,7 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
     @app.get("/api/v1/arena/today")
     def arena_today(
         draw_date: str | None = None,
-        target: str = Query(default="lo2_nhay", pattern="^(lo2_nhay|de2|de3)$"),
+        target: str = Query(default="lo2_nhay", pattern="^(lo2_nhay|de2|de3|de_dan|xien)$"),
     ) -> dict[str, Any]:
         conn = connect_db(_ensure_db())
         target_date = draw_date or get_latest_commitment_date(conn)
@@ -234,32 +238,44 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
         pub = format_public_commitment(dict(c_row), visibility_mode=_vis_mode())
         events = fetch_daily_events(conn, target_date)
         lb = fetch_leaderboard(conn, target_kind=target)
+        runtime_map = load_bot_runtime_states(conn)
 
         bots_view: list[dict[str, Any]] = []
         if not pub["picks_hidden"]:
             allocs = conn.execute(
-                "SELECT * FROM daily_allocations WHERE draw_date = ? ORDER BY alloc_cb DESC",
+                "SELECT * FROM daily_allocations WHERE draw_date = ? ORDER BY alloc_cb DESC, id ASC",
                 (target_date,),
             ).fetchall()
             grouped: dict[str, dict[str, list[dict[str, Any]]]] = {}
             for a in allocs:
-                grouped.setdefault(a["agent_id"], {"lo2_nhay": [], "de2": [], "de3": []})[a["target_kind"]].append(
-                    {
-                        "number": a["number_str"],
-                        "alloc_cb": float(a["alloc_cb"]),
-                        "points": int(round(float(a["alloc_cb"]) / 27_000.0)) if a["target_kind"] == "lo2_nhay" else 0,
-                        "hit_count": a["hit_count"],
-                        "net_pnl_cb": a["net_pnl_cb"],
-                        "prob_est": float(a["prob_est"]),
-                        "is_event_surge": bool(a["is_event_surge"]),
-                        "event_tags": a["event_tags"],
-                        "reasoning": a["reasoning"],
-                    }
-                )
+                bucket = grouped.setdefault(a["agent_id"], {tk: [] for tk in ALL_TARGET_KINDS})
+                tk_r = str(a["target_kind"])
+                if tk_r in bucket:
+                    bucket[tk_r].append(
+                        {
+                            "number": a["number_str"],
+                            "alloc_cb": float(a["alloc_cb"]),
+                            "points": int(round(float(a["alloc_cb"]) / 27_000.0)) if tk_r == "lo2_nhay" else 0,
+                            "hit_count": a["hit_count"],
+                            "net_pnl_cb": a["net_pnl_cb"],
+                            "prob_est": float(a["prob_est"]),
+                            "is_event_surge": bool(a["is_event_surge"]),
+                            "event_tags": a["event_tags"],
+                            "reasoning": a["reasoning"],
+                        }
+                    )
             for agent in lb:
                 aid = agent["agent_id"]
-                g = grouped.get(aid, {"lo2_nhay": [], "de2": [], "de3": []})
+                g = grouped.get(aid, {tk: [] for tk in ALL_TARGET_KINDS})
                 target_picks = g.get(target, [])
+                rt = runtime_map.get(aid) or {}
+                frame_badge = None
+                if isinstance(rt.get("frame"), dict) and "num" in rt["frame"]:
+                    fr = rt["frame"]
+                    frame_badge = f"Khung {fr.get('max_days', 3)}N · Số {int(fr['num']):02d} (Ngày {fr.get('day', 1)}/{fr.get('max_days', 3)})"
+                elif aid == "bot_meta_adaptive" and rt.get("days_observed"):
+                    frame_badge = f"Tự học {int(rt['days_observed'])} kỳ"
+
                 bots_view.append(
                     {
                         "rank": agent["rank"],
@@ -276,10 +292,13 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
                         "v3_pvalue": agent["paired_pvalue_all"],
                         "v3_weight": agent["v3_weight"],
                         "referee_label": agent["referee_label"],
+                        "frame_badge": frame_badge,
                         "active_picks": target_picks,
                         "lo2_picks": g["lo2_nhay"],
                         "de2_picks": g["de2"],
                         "de3_picks": g["de3"],
+                        "de_dan_picks": g["de_dan"],
+                        "xien_picks": g["xien"],
                         "de2_pick": g["de2"][0]["number"] if g["de2"] else None,
                         "de3_pick": g["de3"][0]["number"] if g["de3"] else None,
                     }
@@ -336,16 +355,18 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
         ).fetchall()
         grouped: dict[str, dict[str, list[dict[str, Any]]]] = {}
         for a in allocs:
-            grouped.setdefault(a["agent_id"], {"lo2_nhay": [], "de2": [], "de3": []})[a["target_kind"]].append(
-                {
-                    "number": a["number_str"],
-                    "alloc_cb": float(a["alloc_cb"]),
-                    "prob_est": float(a["prob_est"]),
-                    "is_event_surge": bool(a["is_event_surge"]),
-                    "event_tags": a["event_tags"],
-                    "reasoning": a["reasoning"],
-                }
-            )
+            bucket = grouped.setdefault(a["agent_id"], {tk: [] for tk in ALL_TARGET_KINDS})
+            if str(a["target_kind"]) in bucket:
+                bucket[str(a["target_kind"])].append(
+                    {
+                        "number": a["number_str"],
+                        "alloc_cb": float(a["alloc_cb"]),
+                        "prob_est": float(a["prob_est"]),
+                        "is_event_surge": bool(a["is_event_surge"]),
+                        "event_tags": a["event_tags"],
+                        "reasoning": a["reasoning"],
+                    }
+                )
 
         lb = fetch_leaderboard(conn, target_kind="lo2_nhay")
         consensus_raw = bmap.get("consensus_top_ai")
@@ -411,10 +432,10 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
     @app.get("/api/v1/arena/bot/{agent_id}")
     def arena_bot_detail(
         agent_id: str,
-        target: str = Query(default="lo2_nhay", pattern="^(lo2_nhay|de2|de3)$"),
+        target: str = Query(default="lo2_nhay", pattern="^(lo2_nhay|de2|de3|de_dan|xien)$"),
         history_days: int = Query(default=15, ge=1, le=60),
     ) -> dict[str, Any]:
-        """Complete profile of one AI Bot strictly separated by target (lo2_nhay | de2 | de3)."""
+        """Complete profile of one AI Bot strictly separated across ALL 5 targets (lo2_nhay | de2 | de3 | de_dan | xien)."""
         conn = connect_db(_ensure_db())
         ensure_schema(conn)
 
@@ -427,7 +448,7 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
                 "baseline_prob_pct": 23.82,
                 "baseline_note": "Chuẩn nền Tier-WOR: 23,82%",
                 "asset_label": "Tài sản Lô 2 số (từ 10M cb)",
-                "sizing_note": None,  # uses agent's own sizing_rule
+                "sizing_note": None,
             },
             "de2": {
                 "short_name": "Đề 2 số",
@@ -449,20 +470,64 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
                 "asset_label": "Tài sản 3 càng Đề (từ 10M cb)",
                 "sizing_note": "Khởi điểm 50k cb/kỳ (1k ăn 900k) — tự vay vốn âm & tăng cược gỡ lỗ khi trượt/âm quỹ",
             },
+            "de_dan": {
+                "short_name": "Dàn Đề 8–20 số",
+                "title": "Dàn Đề 8–20 số (Chạm/Tổng/Bộ ±5 · 1k ăn 95k)",
+                "payout_label": "1.000 cb/số ăn 95.000 cb (trúng G.ĐB trong dàn 8–20 số)",
+                "number_col_label": "Số trong Dàn Đề (00–99)",
+                "baseline_prob_pct": 12.00,
+                "baseline_note": "Chuẩn nền: 8–20% tùy số lượng dàn",
+                "asset_label": "Tài sản Dàn Đề (từ 10M cb)",
+                "sizing_note": "Tổng quỹ ~240k cb/kỳ chia đều dàn 8–20 số (1k ăn 95k) — tự vay vốn âm & tăng gỡ",
+            },
+            "xien": {
+                "short_name": "Xiên 2 & Xiên 3",
+                "title": "Xiên 2 (1 ăn 17) & Xiên 3 (1 ăn 65)",
+                "payout_label": "Xiên 2: 1k ăn 17k · Xiên 3: 1k ăn 65k (tất cả số cùng về trong 27 giải)",
+                "number_col_label": "Vé Xiên (AA-BB / AA-BB-CC)",
+                "baseline_prob_pct": 5.56,
+                "baseline_note": "Chuẩn nền Tier-WOR: Xiên 2 ~5,56% · Xiên 3 ~1,29%",
+                "asset_label": "Tài sản Xiên 2/3 (từ 10M cb)",
+                "sizing_note": "Tổng quỹ ~160k cb/kỳ chia 3 Xiên 2 + 1 Xiên 3 — tự vay vốn âm & tăng gỡ",
+            },
         }
         tmeta = target_meta_map[target]
 
         lb_all_targets = {
             tk: {r["agent_id"]: r for r in fetch_leaderboard(conn, target_kind=tk)}
-            for tk in ("lo2_nhay", "de2", "de3")
+            for tk in ALL_TARGET_KINDS
         }
         agent = lb_all_targets[target].get(agent_id)
         if not agent:
             conn.close()
             raise HTTPException(status_code=404, detail=f"Không tìm thấy AI Bot `{agent_id}`.")
 
+        runtime_all = load_bot_runtime_states(conn)
+        my_runtime = runtime_all.get(agent_id) or {}
+        if agent_id == "bot_meta_adaptive":
+            name_map = {a.agent_id: a.display_name for a in AGENT_CATALOG}
+            pe = my_runtime.get("peer_ewma") or {}
+            ranked_peers = []
+            for pid, st_p in pe.items():
+                tr = float(st_p.get("trials", 0.0))
+                h = float(st_p.get("hits", 0.0))
+                if tr > 0:
+                    ranked_peers.append(
+                        {
+                            "agent_id": pid,
+                            "display_name": name_map.get(pid, pid),
+                            "ewma_hit_rate_pct": round(((h + 8.0 * 0.2382) / (tr + 8.0)) * 100.0, 2),
+                        }
+                    )
+            ranked_peers.sort(key=lambda x: x["ewma_hit_rate_pct"], reverse=True)
+            my_runtime = {
+                "days_observed": int(my_runtime.get("days_observed", 0)),
+                "top_learned_peers": ranked_peers[:5],
+                "recent_lessons": list(my_runtime.get("recent_lessons") or [])[:6],
+            }
+
         targets_summary: dict[str, dict[str, Any]] = {}
-        for tk in ("lo2_nhay", "de2", "de3"):
+        for tk in ALL_TARGET_KINDS:
             r_tk = lb_all_targets[tk][agent_id]
             targets_summary[tk] = {
                 "target": tk,
@@ -516,7 +581,7 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
             ).fetchall()
             nav_cb = float(agent["ending_cb"])
             init_cb_val = float(agent["initial_cb"])
-            by_kind: dict[str, list[dict[str, Any]]] = {"lo2_nhay": [], "de2": [], "de3": []}
+            by_kind: dict[str, list[dict[str, Any]]] = {tk: [] for tk in ALL_TARGET_KINDS}
             for a in a_rows:
                 tk_row = str(a["target_kind"])
                 nav_for_kind = float(lb_all_targets.get(tk_row, {}).get(agent_id, {}).get("ending_cb", nav_cb))
@@ -552,11 +617,7 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
             )
 
             if target == "lo2_nhay":
-                surge_note = (
-                    f" Đang KÍCH HOẠT SỰ KIỆN ({ev_tags}) kết hợp tăng điểm."
-                    if is_surge
-                    else ""
-                )
+                surge_note = f" Đang KÍCH HOẠT SỰ KIỆN ({ev_tags}) kết hợp tăng điểm." if is_surge else ""
                 how_text = (
                     f"{debt_prefix}Kỳ {target_date}, ở mục Lô 2 số (00–99 · 1 điểm = 27.000 cb ăn 99.000 cb/nháy), "
                     f"Bot giải ngân {tot_pts} điểm = {tot_cb:,.0f} cb ({pct_nav:.2f}% mức vốn quy chiếu) "
@@ -567,14 +628,28 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
                 how_text = (
                     f"{debt_prefix}Kỳ {target_date}, ở mục Đề 2 số G.ĐB (00–99 · 1.000 cb ăn 95.000 cb), "
                     f"Bot đánh bạch thủ số {num_str} với mức cược {tot_cb:,.0f} cb "
-                    f"(trúng ăn 95× = {tot_cb * 95:,.0f} cb; quỹ Đề tách riêng hoàn toàn khỏi Lô & 3 càng)."
+                    f"(trúng ăn 95× = {tot_cb * 95:,.0f} cb; quỹ Đề tách riêng hoàn toàn)."
                 )
-            else:
+            elif target == "de3":
                 num_str = active_picks[0]["number"] if active_picks else "—"
                 how_text = (
                     f"{debt_prefix}Kỳ {target_date}, ở mục 3 càng Đề G.ĐB (000–999 · 1.000 cb ăn 900.000 cb), "
                     f"Bot đánh bạch thủ số {num_str} với mức cược {tot_cb:,.0f} cb "
-                    f"(trúng ăn 900× = {tot_cb * 900:,.0f} cb; quỹ 3 càng tách riêng hoàn toàn khỏi Lô & Đề)."
+                    f"(trúng ăn 900× = {tot_cb * 900:,.0f} cb; quỹ 3 càng tách riêng hoàn toàn)."
+                )
+            elif target == "de_dan":
+                per_n = active_picks[0]["alloc_cb"] if active_picks else 0.0
+                how_text = (
+                    f"{debt_prefix}Kỳ {target_date}, ở mục Dàn Đề 8–20 số (1.000 cb ăn 95.000 cb), "
+                    f"Bot rải đều {per_n:,.0f} cb/số × {len(active_picks)} số = {tot_cb:,.0f} cb "
+                    f"(chỉ cần 1 số trong dàn về 2 số cuối G.ĐB ăn {per_n * 95:,.0f} cb; quỹ Dàn Đề tách riêng)."
+                )
+            else:
+                x2_c = sum(1 for x in active_picks if len(str(x["number"]).split("-")) == 2)
+                x3_c = sum(1 for x in active_picks if len(str(x["number"]).split("-")) == 3)
+                how_text = (
+                    f"{debt_prefix}Kỳ {target_date}, ở mục Xiên 2 (1 ăn 17) & Xiên 3 (1 ăn 65), "
+                    f"Bot giải ngân tổng {tot_cb:,.0f} cb vào {x2_c} vé Xiên 2 và {x3_c} vé Xiên 3 (quỹ Xiên tách riêng)."
                 )
 
             pb_row = conn.execute(
@@ -583,13 +658,24 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
             ).fetchone()
             pb_obj = None
             if pb_row:
-                hl_mode = "lo2" if target == "lo2_nhay" else ("de2_gdb" if target == "de2" else "de3_gdb")
+                if target == "lo2_nhay":
+                    hl_mode = "lo2"
+                    hl_nums = json.loads(pb_row["highlighted_json"])
+                elif target == "xien":
+                    hl_mode = "lo2"
+                    hl_nums = sorted({p for x in active_picks for p in str(x["number"]).split("-") if len(p) == 2})
+                elif target in ("de2", "de_dan"):
+                    hl_mode = "de2_gdb"
+                    hl_nums = []
+                else:
+                    hl_mode = "de3_gdb"
+                    hl_nums = []
                 pb_obj = {
                     "prizes": json.loads(pb_row["prizes_json"]),
                     "heads_table": json.loads(pb_row["heads_json"]),
-                    "highlighted_lo2": json.loads(pb_row["highlighted_json"]) if target == "lo2_nhay" else [],
+                    "highlighted_lo2": hl_nums,
                     "highlight_mode": hl_mode,
-                    "highlight_target_number": active_picks[0]["number"] if (active_picks and target != "lo2_nhay") else None,
+                    "highlight_target_number": active_picks[0]["number"] if (active_picks and target in ("de2", "de3")) else None,
                     "summary_note": pb_row["summary_note"],
                 }
 
@@ -667,6 +753,8 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
 
         d2_row = lb_all_targets["de2"][agent_id]
         d3_row = lb_all_targets["de3"][agent_id]
+        dd_row = lb_all_targets["de_dan"][agent_id]
+        xi_row = lb_all_targets["xien"][agent_id]
         return {
             "active_target": target,
             "targets_summary": targets_summary,
@@ -700,10 +788,15 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
                 "v3_weight": float(agent["v3_weight"]),
                 "paired_pvalue_all": float(agent["paired_pvalue_all"]),
                 "referee_label": agent["referee_label"],
+                "runtime_state": my_runtime,
                 "de2_ending_cb": float(d2_row.get("ending_cb", agent["initial_cb"])),
                 "de2_roi_pct": round(float(d2_row.get("cumulative_roi", 0.0)) * 100.0, 2),
                 "de3_ending_cb": float(d3_row.get("ending_cb", agent["initial_cb"])),
                 "de3_roi_pct": round(float(d3_row.get("cumulative_roi", 0.0)) * 100.0, 2),
+                "de_dan_ending_cb": float(dd_row.get("ending_cb", agent["initial_cb"])),
+                "de_dan_roi_pct": round(float(dd_row.get("cumulative_roi", 0.0)) * 100.0, 2),
+                "xien_ending_cb": float(xi_row.get("ending_cb", agent["initial_cb"])),
+                "xien_roi_pct": round(float(xi_row.get("cumulative_roi", 0.0)) * 100.0, 2),
             },
             "today": today_info,
             "recent_history": recent_history,
@@ -825,6 +918,45 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
                 else:
                     out[key] = p.read_text(encoding="utf-8")
         return out
+
+    # --- 7. Zero-Touch Automation Pipeline Status & On-Demand Triggers ---
+    @app.get("/api/v1/arena/pipeline-status")
+    def arena_pipeline_status(limit: int = Query(default=15, ge=1, le=50)) -> dict[str, Any]:
+        conn = connect_db(_ensure_db())
+        runs = fetch_pipeline_runs(conn, limit=limit)
+        latest_settled = get_latest_settled_date(conn, target_kind="lo2_nhay")
+        latest_commit = get_latest_commitment_date(conn)
+        c_row = (
+            conn.execute("SELECT draw_date, status, committed_at, revealed_at FROM daily_commitments WHERE draw_date = ?", (latest_commit,)).fetchone()
+            if latest_commit
+            else None
+        )
+        rt_states = load_bot_runtime_states(conn)
+        conn.close()
+        return {
+            "latest_settled_date": latest_settled,
+            "latest_commitment": dict(c_row) if c_row else None,
+            "schedule_hint": "17:00 Auto-Commit · 18:35 Auto-Settle (UTC+7)",
+            "windows_install_cmd": "powershell -ExecutionPolicy Bypass -File scripts\\install_windows_scheduler.ps1",
+            "daemon_cmd": "python -m src.cli arena-auto-daemon",
+            "active_runtime_states": len(rt_states),
+            "runs": runs,
+        }
+
+    @app.post("/api/v1/arena/pipeline/run-commit")
+    def arena_pipeline_run_commit(force: bool = False) -> dict[str, Any]:
+        return run_auto_commit(project_root, fetch_external=True, force=force, db_path=target_db)
+
+    @app.post("/api/v1/arena/pipeline/run-settle")
+    def arena_pipeline_run_settle(fetch_results: bool = True) -> dict[str, Any]:
+        return run_auto_settle(
+            project_root,
+            fetch_results=fetch_results,
+            max_retries=1,
+            retry_wait_sec=0.0,
+            auto_commit_next=True,
+            db_path=target_db,
+        )
 
     # Serve built React static files if web/dist exists
     dist_dir = project_root / "web" / "dist"

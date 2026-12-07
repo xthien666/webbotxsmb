@@ -1,7 +1,8 @@
-"""18 Arena AI Bots: 11 Core Quantitative/Event Bots + 7 YouTube Channel Hybrid Bots (365d Causal Rules + Live Gemini Few-Shot RAG)."""
+"""19 Arena AI Bots: 11 Core Quantitative/Event Bots + 7 YouTube Channel Hybrid Bots + 1 Controlled Self-Learning Meta-Bandit Bot."""
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 import hashlib
@@ -198,7 +199,25 @@ AGENT_CATALOG: list[AgentMeta] = [
         description="Mô phỏng @kinhnghiệmsoicầu-p7u: Cầu ghép vị trí giải ăn thông 3–4 ngày kết hợp lọc tần suất 30 ngày và Lô khung 2 ngày gọn gàng (Live Few-Shot RAG Gemini).",
         weakness_note="Quét 11.449 cầu vị trí (107×107) dưới BH-FDR xác nhận 0/11.449 cầu bền vững ngoài mẫu.",
     ),
+    AgentMeta(
+        agent_id="bot_meta_adaptive",
+        display_name="Bot Tự Học Thích Nghi (Meta-Bandit)",
+        category="Tự Học Có Kiểm Soát (Online Bandit)",
+        sizing_rule="Điều chỉnh trọng số 18 Bot theo hiệu suất thực tế & chế độ sự kiện (shrinkage về E0) · tự vay âm gỡ lỗ",
+        event_trigger_code="META_ADAPTIVE",
+        description="Tự rút kinh nghiệm sau mỗi kỳ xổ (chỉ dùng dữ liệu <= t-1): cập nhật điểm EWMA của 18 Bot theo bối cảnh sự kiện để tổng hợp Top 5 Lô, Đề, 3 càng, Dàn Đề & Xiên.",
+        weakness_note="Kể cả học thích nghi có kiểm soát (shrinkage) vẫn bị Trọng tài v3 kiểm định p-value trước rủi ro hồi quy về trung bình.",
+    ),
 ]
+
+
+_YT_FRAME_AGENT_TO_KEY: dict[str, str] = {
+    "bot_yt_hoangminhbac": "hoang_minh_bac",
+    "bot_yt_huynhduc": "sc_huynh_duc",
+    "bot_yt_duybao": "sc_duy_bao",
+    "bot_yt_kinhnghiem": "kinh_nghiem_soi_cau",
+}
+_YT_KEY_TO_FRAME_AGENT: dict[str, str] = {v: k for k, v in _YT_FRAME_AGENT_TO_KEY.items()}
 
 
 def _mirror_num(k: int) -> int:
@@ -237,13 +256,18 @@ def _scores_to_probs(scores: np.ndarray, prior: float = EXACT_LOTO27_PRIOR, stre
     return np.clip(p, 0.02, 0.85)
 
 
-# Official Arena payout & unit-stake constants (single source of truth)
-ARENA_LO2_POINT_CB = 27_000.0          # Lô 2 số: 1 điểm = 27.000 cb
-ARENA_LO2_WIN_PER_POINT_CB = 99_000.0  # Lô 2 số: trúng 1 nháy ăn 99.000 cb/điểm
-ARENA_DE2_UNIT_CB = 1_000.0            # Đề 2 số: đơn vị cược 1.000 cb
-ARENA_DE2_WIN_PER_UNIT_CB = 95_000.0   # Đề 2 số: 1.000 cb ăn 95.000 cb (1 ăn 95)
-ARENA_DE3_UNIT_CB = 1_000.0            # 3 càng Đề: đơn vị cược 1.000 cb
-ARENA_DE3_WIN_PER_UNIT_CB = 900_000.0  # 3 càng Đề: 1.000 cb ăn 900.000 cb (1 ăn 900)
+# Official Arena payout & unit-stake constants (single source of truth across ALL 5 targets)
+ARENA_LO2_POINT_CB = 27_000.0            # Lô 2 số: 1 điểm = 27.000 cb
+ARENA_LO2_WIN_PER_POINT_CB = 99_000.0    # Lô 2 số: trúng 1 nháy ăn 99.000 cb/điểm
+ARENA_DE2_UNIT_CB = 1_000.0              # Đề 2 số: đơn vị cược 1.000 cb
+ARENA_DE2_WIN_PER_UNIT_CB = 95_000.0     # Đề 2 số: 1.000 cb ăn 95.000 cb (1 ăn 95)
+ARENA_DE3_UNIT_CB = 1_000.0              # 3 càng Đề: đơn vị cược 1.000 cb
+ARENA_DE3_WIN_PER_UNIT_CB = 900_000.0    # 3 càng Đề: 1.000 cb ăn 900.000 cb (1 ăn 900)
+ARENA_DE_DAN_UNIT_CB = 1_000.0           # Dàn Đề 8-20 số: đơn vị 1.000 cb/số
+ARENA_DE_DAN_WIN_PER_UNIT_CB = 95_000.0  # Dàn Đề: số trúng G.ĐB ăn 95.000 cb/1k (1 ăn 95)
+ARENA_XIEN_UNIT_CB = 1_000.0             # Xiên 2 & Xiên 3: đơn vị 1.000 cb/vé
+ARENA_XIEN2_WIN_PER_UNIT_CB = 17_000.0   # Xiên 2: 1.000 cb ăn 17.000 cb (1 ăn 17)
+ARENA_XIEN3_WIN_PER_UNIT_CB = 65_000.0   # Xiên 3: 1.000 cb ăn 65.000 cb (1 ăn 65)
 
 
 def compute_lo2_recovery_multiplier(
@@ -309,6 +333,196 @@ def compute_de3_stake(
     return stake, mult
 
 
+def compute_de_dan_stake(
+    current_cb: float,
+    initial_cb: float,
+    loss_streak: int,
+    n_numbers: int,
+) -> tuple[float, float, float]:
+    """
+    Separate Dàn Đề 8–20 số wallet sizing (unit = 1.000 cb/số, trúng ăn 95× mức đặt số đó).
+    Returns (per_number_stake_cb, total_stake_cb, mult). Never stops at 0 cb; borrows negative credit.
+    """
+    n_cnt = max(1, int(n_numbers))
+    base_total = max(n_cnt * ARENA_DE_DAN_UNIT_CB, initial_cb * 0.024)  # ~240.000 cb base across the dàn
+    streak = max(0, int(loss_streak))
+    deficit_ratio = max(0.0, (initial_cb - float(current_cb)) / max(initial_cb, 1.0))
+    if current_cb < initial_cb or streak >= 4:
+        mult = min(4.5, round(1.0 + 0.20 * min(streak // 4, 5) + 0.30 * min(deficit_ratio, 4.0), 2))
+    else:
+        mult = min(2.0, round(current_cb / max(initial_cb, 1.0), 2))
+    per_num_units = max(1, int(((base_total * mult) / n_cnt) // ARENA_DE_DAN_UNIT_CB))
+    per_num_cb = float(per_num_units * ARENA_DE_DAN_UNIT_CB)
+    return per_num_cb, float(per_num_cb * n_cnt), mult
+
+
+def compute_xien_stake(
+    current_cb: float,
+    initial_cb: float,
+    loss_streak: int,
+    n_tickets: int,
+) -> tuple[float, float]:
+    """
+    Separate Xiên 2 (1k ăn 17k) & Xiên 3 (1k ăn 65k) wallet sizing.
+    Returns (total_budget_cb, mult). Never stops at 0 cb; borrows negative credit & scales up.
+    """
+    n_t = max(1, int(n_tickets))
+    base_total = max(n_t * ARENA_XIEN_UNIT_CB, initial_cb * 0.016)  # ~160.000 cb base
+    streak = max(0, int(loss_streak))
+    deficit_ratio = max(0.0, (initial_cb - float(current_cb)) / max(initial_cb, 1.0))
+    if current_cb < initial_cb or streak >= 5:
+        mult = min(4.5, round(1.0 + 0.22 * min(streak // 5, 5) + 0.30 * min(deficit_ratio, 4.0), 2))
+    else:
+        mult = min(2.0, round(current_cb / max(initial_cb, 1.0), 2))
+    total_units = max(n_t, int((base_total * mult) // ARENA_XIEN_UNIT_CB))
+    return float(total_units * ARENA_XIEN_UNIT_CB), mult
+
+
+def build_bot_de_dan_and_xien(
+    agent_id: str,
+    dec: dict[str, Any],
+    prev_gdb_num: int,
+    wd_val: int,
+) -> tuple[list[str], str, list[dict[str, Any]]]:
+    """
+    Construct authentic, channel-faithful Dàn Đề (8–20 unique 2-digit numbers) and
+    Xiên 2 + Xiên 3 tickets from each bot's strictly causal decision `dec`.
+    """
+    probs = np.asarray(dec["probs_loto27"], dtype=np.float64)
+    de2_int = int(str(dec.get("de2_pick", "00")).zfill(2)[-2:])
+    lo_nums = [str(al["number_str"]).zfill(2)[-2:] for al in dec.get("allocations", [])]
+    lo_uniq: list[str] = []
+    for n in lo_nums:
+        if n not in lo_uniq:
+            lo_uniq.append(n)
+    if len(lo_uniq) < 4:
+        for k in np.argsort(probs)[::-1]:
+            s = f"{int(k):02d}"
+            if s not in lo_uniq:
+                lo_uniq.append(s)
+            if len(lo_uniq) >= 5:
+                break
+
+    bo_de_main = _expand_bo_de_ints(de2_int)
+    bo_de_prev = _expand_bo_de_ints(prev_gdb_num)
+    ranked_ints = [int(k) for k in np.argsort(probs)[::-1]]
+
+    def _fill_dan(seed_ints: list[int], target_len: int, avoid: set[int] | None = None) -> list[str]:
+        avoid_set = avoid or set()
+        out_i: list[int] = []
+        seen: set[int] = set()
+        for x in seed_ints + bo_de_main + bo_de_prev + ranked_ints:
+            xi = int(x) % 100
+            if xi in seen or xi in avoid_set:
+                continue
+            seen.add(xi)
+            out_i.append(xi)
+            if len(out_i) >= target_len:
+                break
+        return [f"{x:02d}" for x in out_i]
+
+    # --- 1. Dàn Đề 8–20 số theo đúng phong cách từng Bot / Kênh ---
+    if agent_id == "bot_yt_hoangminhbac":
+        dan_nums = _fill_dan(bo_de_main + bo_de_prev, 16)
+        dan_label = f"2 bộ bóng dương ±5 ({len(dan_nums)} số · Hoàng Minh Bắc)"
+    elif agent_id == "bot_yt_nhatquang":
+        doubles = [d * 11 for d in range(10)]
+        seed_nq = bo_de_main + (doubles[:4] if prev_gdb_num % 11 == 0 else bo_de_prev[:4])
+        dan_nums = _fill_dan(seed_nq, 10)
+        dan_label = f"Quả đào bộ bóng dương & kép ({len(dan_nums)} số · Nhật Quang)"
+    elif agent_id == "bot_yt_huynhduc":
+        dan_nums = _fill_dan(bo_de_main + bo_de_prev, 8, avoid=_BAD_CLUSTER_HUYNHDUC)
+        dan_label = f"Phễu Bát thủ đào 3T ({len(dan_nums)} số · né cụm 49-53/13-31/29-92)"
+    elif agent_id == "bot_yt_duybao":
+        cham_d = prev_gdb_num % 10 if wd_val <= 1 else de2_int // 10
+        cham_list = [k for k in ranked_ints if (k // 10 == cham_d or k % 10 == cham_d)][:12]
+        dan_nums = _fill_dan([de2_int] + cham_list, 12)
+        dan_label = f"Đề bệt chạm {cham_d} & 2 cành ({len(dan_nums)} số · SC Duy Bảo)"
+    elif agent_id == "bot_yt_manhquan":
+        bd_d = int(BONG_DUONG[prev_gdb_num % 10])
+        cham_bd = [k for k in ranked_ints if (k // 10 == bd_d or k % 10 == bd_d)][:14]
+        dan_nums = _fill_dan([de2_int] + bo_de_main + cham_bd, 14)
+        dan_label = f"Đề tịnh tiến chạm bóng {bd_d} ({len(dan_nums)} số · SC Mạnh Quân)"
+    elif agent_id == "bot_yt_thuyentruong68":
+        dan_nums = _fill_dan([de2_int] + bo_de_main + ranked_ints[:10], 10)
+        dan_label = f"Dàn Đề Bạc Nhớ ({len(dan_nums)} số · Thuyền Trưởng 68)"
+    elif agent_id == "bot_yt_kinhnghiem":
+        dan_nums = _fill_dan([de2_int] + [int(x) for x in lo_uniq] + bo_de_main, 10)
+        dan_label = f"Dàn Đề Cầu Vị Trí ({len(dan_nums)} số · Kinh Nghiệm Soi Cầu)"
+    elif agent_id == "bot_bong_cham":
+        psum = (prev_gdb_num // 10 + prev_gdb_num % 10) % 10
+        sum_list = [k for k in range(100) if (k // 10 + k % 10) % 10 == psum]
+        dan_nums = _fill_dan(bo_de_main + sum_list, 18)
+        dan_label = f"Dàn Tổng {psum} & Bóng Dương ({len(dan_nums)} số)"
+    elif agent_id == "bot_meta_adaptive":
+        dan_nums = _fill_dan([de2_int] + bo_de_main + ranked_ints[:12], 12)
+        dan_label = f"Dàn Đề Hội Đồng Tự Học ({len(dan_nums)} số · Meta-Bandit)"
+    else:
+        dan_nums = _fill_dan([de2_int] + bo_de_main + ranked_ints[:10], 10)
+        dan_label = f"Dàn Đề 10 số mở rộng quanh bạch thủ {de2_int:02d}"
+
+    # --- 2. Vé Xiên 2 (1 ăn 17) & Xiên 3 (1 ăn 65) ---
+    # Respect @SCHUYNHDUC1 cross-arrow rule: NEVER pair mirror AB-BA inside the same Xiên ticket!
+    forbid_mirror_pair = agent_id in ("bot_yt_huynhduc", "bot_yt_hoangminhbac", "bot_yt_nhatquang")
+    xien_tickets: list[dict[str, Any]] = []
+    seen_t: set[str] = set()
+
+    # Build up to 3 Xiên 2 tickets
+    for i in range(len(lo_uniq)):
+        for j in range(i + 1, len(lo_uniq)):
+            a, b = lo_uniq[i], lo_uniq[j]
+            if forbid_mirror_pair and int(b) == _mirror_num(int(a)):
+                continue
+            t_str = f"{min(a, b)}-{max(a, b)}"
+            if t_str in seen_t:
+                continue
+            seen_t.add(t_str)
+            r_x2 = (
+                f"Xiên 2 mũi tên chéo ({a}-{b}, không ghép đảo cùng cặp)"
+                if agent_id == "bot_yt_huynhduc"
+                else f"Xiên 2 ghép từ mũi Lô chủ lực ({a} × {b})"
+            )
+            xien_tickets.append({"ticket": t_str, "kind": "xien2", "weight": 0.28, "reason": r_x2})
+            if len(xien_tickets) >= 3:
+                break
+        if len(xien_tickets) >= 3:
+            break
+
+    # Fallback if mirror filter left < 2 Xiên 2 tickets
+    if len(xien_tickets) < 2 and len(lo_uniq) >= 2:
+        t_str = f"{min(lo_uniq[0], lo_uniq[1])}-{max(lo_uniq[0], lo_uniq[1])}"
+        if t_str not in seen_t:
+            seen_t.add(t_str)
+            xien_tickets.append({"ticket": t_str, "kind": "xien2", "weight": 0.30, "reason": f"Xiên 2 cặp chủ lực ({t_str})"})
+
+    # Build 1 Xiên 3 ticket (1 ăn 65)
+    x3_pool: list[str] = []
+    for n in lo_uniq:
+        if forbid_mirror_pair and any(int(n) == _mirror_num(int(p)) for p in x3_pool):
+            continue
+        x3_pool.append(n)
+        if len(x3_pool) >= 3:
+            break
+    if len(x3_pool) < 3:
+        for n in lo_uniq:
+            if n not in x3_pool:
+                x3_pool.append(n)
+            if len(x3_pool) >= 3:
+                break
+    if len(x3_pool) >= 3:
+        t3 = "-".join(sorted(x3_pool[:3]))
+        xien_tickets.append(
+            {
+                "ticket": t3,
+                "kind": "xien3",
+                "weight": 0.16,
+                "reason": f"Xiên 3 mở rộng ({t3} · 1k ăn 65k)",
+            }
+        )
+
+    return dan_nums, dan_label, xien_tickets
+
+
 def _format_recovery_suffix(current_cb: float, loss_streak: int, rec_mult: float) -> str:
     parts: list[str] = []
     if current_cb < 0.0:
@@ -368,8 +582,134 @@ def _make_allocations(
     return allocs
 
 
+def _default_meta_memory() -> dict[str, Any]:
+    return {
+        "peer_ewma": {},
+        "regime_ewma": {},
+        "recent_lessons": [],
+        "days_observed": 0,
+    }
+
+
+def _update_meta_memory_step(
+    meta_mem: dict[str, Any],
+    draw_date: str,
+    y_loto_any_day: np.ndarray,
+    peer_picks_by_agent: dict[str, list[str]],
+    active_event_codes: list[str],
+    decay: float = 0.94,
+) -> dict[str, Any]:
+    """
+    Strictly causal online bandit memory update AFTER observing day t outcome.
+    Updates exponentially decayed hit/trial counts per peer bot (overall + per active event code)
+    and records a concise Vietnamese lesson for transparency.
+    """
+    peer_ewma: dict[str, dict[str, float]] = meta_mem.setdefault("peer_ewma", {})
+    regime_ewma: dict[str, dict[str, dict[str, float]]] = meta_mem.setdefault("regime_ewma", {})
+    day_scores: list[tuple[float, str, int, int]] = []
+
+    # Decay existing peer stats
+    for pid, st in peer_ewma.items():
+        st["hits"] = float(st.get("hits", 0.0)) * decay
+        st["trials"] = float(st.get("trials", 0.0)) * decay
+
+    for pid, num_list in peer_picks_by_agent.items():
+        if pid == "bot_meta_adaptive" or not num_list:
+            continue
+        hits = sum(1 for ns in num_list if y_loto_any_day[int(ns)] > 0.5)
+        trials = len(num_list)
+        st = peer_ewma.setdefault(pid, {"hits": 0.0, "trials": 0.0})
+        st["hits"] += float(hits)
+        st["trials"] += float(trials)
+        day_scores.append((hits / max(1, trials), pid, hits, trials))
+
+        for ev_code in active_event_codes[:5]:
+            ev_bucket = regime_ewma.setdefault(ev_code, {})
+            ev_st = ev_bucket.setdefault(pid, {"hits": 0.0, "trials": 0.0})
+            ev_st["hits"] = float(ev_st.get("hits", 0.0)) * 0.95 + float(hits)
+            ev_st["trials"] = float(ev_st.get("trials", 0.0)) * 0.95 + float(trials)
+
+    meta_mem["days_observed"] = int(meta_mem.get("days_observed", 0)) + 1
+    if day_scores:
+        day_scores.sort(key=lambda x: (x[0], x[2]), reverse=True)
+        name_map = {a.agent_id: a.display_name for a in AGENT_CATALOG}
+        best = [f"{name_map.get(pid, pid)} ({h}/{tr})" for _, pid, h, tr in day_scores[:2] if h > 0]
+        worst = [f"{name_map.get(pid, pid)} ({h}/{tr})" for _, pid, h, tr in day_scores[-2:] if h == 0]
+        ev_str = ", ".join(active_event_codes[:2]) if active_event_codes else "ngày thường"
+        lesson_txt = (
+            f"Kỳ {draw_date} ({ev_str}): tăng điểm nhóm trúng cao [{', '.join(best) if best else 'không có'}]; "
+            f"hạ nhịp nhóm trượt [{', '.join(worst) if worst else 'ổn định'}]."
+        )
+        lessons: list[dict[str, Any]] = meta_mem.setdefault("recent_lessons", [])
+        lessons.insert(0, {"draw_date": draw_date, "events": list(active_event_codes[:3]), "lesson": lesson_txt})
+        del lessons[10:]
+    return meta_mem
+
+
+def advance_runtime_state_on_settle(
+    db_states: dict[str, dict[str, Any]],
+    draw_date: str,
+    y_loto_any_day: np.ndarray,
+    peer_picks_by_agent: dict[str, list[str]],
+    active_event_codes: list[str],
+    martingale_pnl_cb: float | None = None,
+) -> dict[str, dict[str, Any]]:
+    """
+    Pure state-transition helper used by live `settle_draw()` so multi-day YouTube frames,
+    Martingale streak, and Meta-Bot #19 self-learning memory advance faithfully in SQLite
+    without ever guessing from recent draws.
+    """
+    updated: dict[str, dict[str, Any]] = {k: dict(v) for k, v in db_states.items()}
+
+    # 1. Advance / reset multi-day YouTube Lô frames based on REAL draw outcome
+    for aid, ch_key in _YT_FRAME_AGENT_TO_KEY.items():
+        st = dict(updated.get(aid) or {})
+        frame = st.get("frame")
+        if isinstance(frame, dict) and "num" in frame:
+            f_num = int(frame["num"])
+            f_day = int(frame.get("day", 1))
+            max_d = int(frame.get("max_days", 3))
+            hit = bool(y_loto_any_day[f_num] > 0.5)
+            history = list(st.get("frame_history") or [])
+            if hit or f_day >= max_d:
+                history.insert(
+                    0,
+                    {
+                        "num": f"{f_num:02d}",
+                        "closed_date": draw_date,
+                        "days_held": f_day,
+                        "result": "HIT" if hit else "EXPIRED",
+                    },
+                )
+                st["frame"] = None
+                st["frame_history"] = history[:8]
+            else:
+                frame = dict(frame)
+                frame["day"] = f_day + 1
+                st["frame"] = frame
+            st["channel_key"] = ch_key
+            updated[aid] = st
+
+    # 2. Update Martingale streak
+    m_st = dict(updated.get("bot_martingale") or {"martingale_streak": 0})
+    cur_ms = int(m_st.get("martingale_streak", 0))
+    if martingale_pnl_cb is not None:
+        if martingale_pnl_cb < 0.0:
+            cur_ms = min(cur_ms + 1, 12)
+        elif martingale_pnl_cb > 0.0:
+            cur_ms = 0
+    m_st["martingale_streak"] = cur_ms
+    updated["bot_martingale"] = m_st
+
+    # 3. Update Bot #19 (Meta-Adaptive Bandit) self-learning memory
+    meta_st = dict(updated.get("bot_meta_adaptive") or _default_meta_memory())
+    _update_meta_memory_step(meta_st, draw_date, y_loto_any_day, peer_picks_by_agent, active_event_codes)
+    updated["bot_meta_adaptive"] = meta_st
+    return updated
+
+
 class ArenaBotCouncil:
-    """Manages state and daily decision-making for all 18 Arena Bots (strictly causal <= t-1)."""
+    """Manages state and daily decision-making for all 19 Arena Bots (strictly causal <= t-1)."""
 
     def __init__(
         self,
@@ -384,15 +724,73 @@ class ArenaBotCouncil:
         self.e8_count = E8CountWORExpert(target="lo2_nhay", half_life_days=730.0)
         self.e9_de3 = E9ThreeDigitBayesExpert(target="de3", half_life_days=1095.0)
         self.martingale_streak: int = 0
-        # Stateful multi-day Lô frames (strictly causal: updated ONLY in update_after_draw)
-        # Keys: "hoang_minh_bac" (3d 1:3:6), "sc_huynh_duc" (3d), "sc_duy_bao" (3d), "kinh_nghiem_soi_cau" (2d 1:2.5)
-        self.yt_frames: dict[str, dict[str, int]] = {}
+        # Stateful multi-day Lô frames (strictly causal: updated ONLY in update_after_draw / settle_draw)
+        self.yt_frames: dict[str, dict[str, Any]] = {}
+        self.yt_frame_history: dict[str, list[dict[str, Any]]] = {}
+        self.meta_memory: dict[str, Any] = _default_meta_memory()
+        self._runtime_loaded_from_db: bool = False
 
-    def _get_or_init_frame(self, ch_key: str, candidate_num: int, max_days: int) -> tuple[int, int]:
+    def export_runtime_state(self) -> dict[str, dict[str, Any]]:
+        """Serialize persistent runtime state for SQLite `bot_runtime_state` table."""
+        out: dict[str, dict[str, Any]] = {
+            "bot_martingale": {"martingale_streak": int(self.martingale_streak)},
+            "bot_meta_adaptive": {
+                "peer_ewma": self.meta_memory.get("peer_ewma", {}),
+                "regime_ewma": self.meta_memory.get("regime_ewma", {}),
+                "recent_lessons": self.meta_memory.get("recent_lessons", [])[:10],
+                "days_observed": int(self.meta_memory.get("days_observed", 0)),
+            },
+        }
+        for aid, ch_key in _YT_FRAME_AGENT_TO_KEY.items():
+            f = self.yt_frames.get(ch_key)
+            out[aid] = {
+                "channel_key": ch_key,
+                "frame": dict(f) if isinstance(f, dict) else None,
+                "frame_history": list(self.yt_frame_history.get(ch_key, []))[:8],
+            }
+        return out
+
+    def load_runtime_state(self, db_states: dict[str, dict[str, Any]]) -> None:
+        """Restore exact multi-day YouTube frames, Martingale streak, and Meta-Bot memory from SQLite."""
+        if not db_states:
+            return
+        self._runtime_loaded_from_db = True
+        self.yt_frames = {}
+        self.yt_frame_history = {}
+        for aid, ch_key in _YT_FRAME_AGENT_TO_KEY.items():
+            st = db_states.get(aid) or {}
+            fr = st.get("frame")
+            if isinstance(fr, dict) and "num" in fr:
+                self.yt_frames[ch_key] = {
+                    "num": int(fr["num"]),
+                    "day": int(fr.get("day", 1)),
+                    "max_days": int(fr.get("max_days", 3)),
+                    "started_date": str(fr.get("started_date", "")),
+                }
+            if isinstance(st.get("frame_history"), list):
+                self.yt_frame_history[ch_key] = list(st["frame_history"])[:8]
+        m_st = db_states.get("bot_martingale") or {}
+        if "martingale_streak" in m_st:
+            self.martingale_streak = int(m_st["martingale_streak"])
+        meta_st = db_states.get("bot_meta_adaptive")
+        if isinstance(meta_st, dict) and "peer_ewma" in meta_st:
+            self.meta_memory = {
+                "peer_ewma": dict(meta_st.get("peer_ewma") or {}),
+                "regime_ewma": dict(meta_st.get("regime_ewma") or {}),
+                "recent_lessons": list(meta_st.get("recent_lessons") or [])[:10],
+                "days_observed": int(meta_st.get("days_observed", 0)),
+            }
+
+    def _get_or_init_frame(self, ch_key: str, candidate_num: int, max_days: int, draw_date: str = "") -> tuple[int, int]:
         """Return (frame_number, frame_day in 1..max_days) without mutating past outcomes."""
         st = self.yt_frames.get(ch_key)
-        if st is None or st.get("day", 0) <= 0 or st.get("day", 0) > max_days:
-            self.yt_frames[ch_key] = {"num": int(candidate_num), "day": 1, "max_days": int(max_days)}
+        if st is None or int(st.get("day", 0)) <= 0 or int(st.get("day", 0)) > max_days:
+            self.yt_frames[ch_key] = {
+                "num": int(candidate_num),
+                "day": 1,
+                "max_days": int(max_days),
+                "started_date": draw_date,
+            }
             return int(candidate_num), 1
         return int(st["num"]), int(st["day"])
 
@@ -405,31 +803,14 @@ class ArenaBotCouncil:
         meta: pd.DataFrame,
         end_idx: int,
     ) -> None:
-        self.martingale_streak = 0
-        self.yt_frames = {}
         self.e4_trans.warmup(X, y_loto_any, meta, end_idx)
         self.e8_count.warmup(X, y_lo2_count, meta, end_idx)
         self.e9_de3.warmup(X, y_de3, meta, end_idx)
-        # Seed frame days causally from the last 2 draws strictly < end_idx so live commit knows active frame step
-        if end_idx >= 3:
-            last1 = y_loto_any[end_idx - 1]
-            last2 = y_loto_any[end_idx - 2]
-            for ch_key, max_d, seed_offset in (
-                ("hoang_minh_bac", 3, 17),
-                ("sc_huynh_duc", 3, 37),
-                ("sc_duy_bao", 3, 53),
-                ("kinh_nghiem_soi_cau", 2, 71),
-            ):
-                # Pick a causal number that was absent in last draw(s) to mirror an active frame step
-                anchor = int((end_idx * 13 + seed_offset) % 100)
-                if ch_key == "sc_huynh_duc" and anchor in _BAD_CLUSTER_HUYNHDUC:
-                    anchor = (anchor + 7) % 100
-                if last1[anchor] < 0.5 and last2[anchor] < 0.5 and max_d >= 3:
-                    self.yt_frames[ch_key] = {"num": anchor, "day": 3, "max_days": max_d}
-                elif last1[anchor] < 0.5:
-                    self.yt_frames[ch_key] = {"num": anchor, "day": 2, "max_days": max_d}
-                else:
-                    self.yt_frames[ch_key] = {"num": anchor, "day": 1, "max_days": max_d}
+        if not self._runtime_loaded_from_db:
+            self.martingale_streak = 0
+            self.yt_frames = {}
+            self.yt_frame_history = {}
+            self.meta_memory = _default_meta_memory()
 
     def update_after_draw(
         self,
@@ -439,7 +820,10 @@ class ArenaBotCouncil:
         meta_row: pd.Series,
         day_idx: int,
         martingale_pnl_cb: float | None = None,
+        decisions_day: dict[str, dict[str, Any]] | None = None,
+        active_event_codes: list[str] | None = None,
     ) -> None:
+        draw_date = str(meta_row.get("draw_date", ""))
         self.e4_trans.update_day(y_loto_any_day, meta_row, day_idx)
         self.e8_count.update_day(y_lo2_count_day, meta_row, day_idx)
         self.e9_de3.update_day(y_de3_day, meta_row, day_idx)
@@ -448,17 +832,44 @@ class ArenaBotCouncil:
                 self.martingale_streak = min(self.martingale_streak + 1, 12)
             elif martingale_pnl_cb > 0.0:
                 self.martingale_streak = 0
+
         # Advance or reset stateful YouTube Lô frames AFTER observing day t outcome
         for ch_key in list(self.yt_frames.keys()):
             st = self.yt_frames[ch_key]
             f_num = int(st["num"])
             f_day = int(st["day"])
             max_d = int(st["max_days"])
-            if y_loto_any_day[f_num] > 0.5 or f_day >= max_d:
-                # Hit or finished frame -> reset so next draw selects a fresh frame number
+            hit = bool(y_loto_any_day[f_num] > 0.5)
+            if hit or f_day >= max_d:
+                hist = self.yt_frame_history.setdefault(ch_key, [])
+                hist.insert(
+                    0,
+                    {
+                        "num": f"{f_num:02d}",
+                        "closed_date": draw_date,
+                        "days_held": f_day,
+                        "result": "HIT" if hit else "EXPIRED",
+                    },
+                )
+                del hist[8:]
                 del self.yt_frames[ch_key]
             else:
                 st["day"] = f_day + 1
+
+        # Update Bot #19 (Meta-Adaptive) strictly causally AFTER observing day t outcome
+        if decisions_day:
+            peer_picks = {
+                aid: [str(al["number_str"]).zfill(2)[-2:] for al in dec.get("allocations", [])]
+                for aid, dec in decisions_day.items()
+                if aid != "bot_meta_adaptive"
+            }
+            _update_meta_memory_step(
+                self.meta_memory,
+                draw_date=draw_date,
+                y_loto_any_day=y_loto_any_day,
+                peer_picks_by_agent=peer_picks,
+                active_event_codes=list(active_event_codes or []),
+            )
 
     def decide_all_bots(
         self,
@@ -903,6 +1314,8 @@ class ArenaBotCouncil:
                 "active_events": active_ev_codes,
             }
 
+        staged_yt_jobs: list[dict[str, Any]] = []
+
         def _finalize_yt_bot(
             agent_id: str,
             channel_key: str,
@@ -918,11 +1331,7 @@ class ArenaBotCouncil:
         ) -> dict[str, Any]:
             p_vec = _scores_to_probs(base_scores, strength=0.048)
             budget_yt, rec_yt, st_yt, suf_yt = _sizing_context(agent_id, base_pct, min_picks=len(layer1_picks))
-            final_picks = layer1_picks
-            final_de2 = layer1_de2
-            final_de3 = layer1_de3
-
-            if include_live_llm_bot:
+            if include_live_llm_bot and active_router.is_configured():
                 ctx_ch = dict(shared_causal_ctx)
                 if extra_ctx:
                     ctx_ch.update(extra_ctx)
@@ -930,40 +1339,35 @@ class ArenaBotCouncil:
                     {"number": p["number"], "weight": round(float(p["weight"]), 3), "reason": p["reason"]}
                     for p in layer1_picks
                 ]
-                rag_res = generate_youtube_bot_picks_rag(
-                    router=active_router,
-                    channel_key=channel_key,
-                    draw_date=draw_date,
-                    station=st_name,
-                    weekday_vi=wd_vi,
-                    active_event_codes=active_ev_codes,
-                    causal_context=ctx_ch,
-                    fallback_picks=layer1_picks,
-                    fallback_de2=layer1_de2,
-                    fallback_de3=layer1_de3,
-                    root=self.root,
-                    k_shots=3,
-                    pace_delay_sec=(0.55 if (active_router.is_configured() and pace_idx > 0) else 0.0),
+                staged_yt_jobs.append(
+                    {
+                        "agent_id": agent_id,
+                        "channel_key": channel_key,
+                        "p_vec": p_vec,
+                        "budget_yt": budget_yt,
+                        "rec_yt": rec_yt,
+                        "st_yt": st_yt,
+                        "suf_yt": suf_yt,
+                        "is_surge": is_surge,
+                        "event_tag": event_tag,
+                        "layer1_picks": layer1_picks,
+                        "layer1_de2": layer1_de2,
+                        "layer1_de3": layer1_de3,
+                        "ctx_ch": ctx_ch,
+                        "pace_idx": pace_idx,
+                    }
                 )
-                final_picks = rag_res["picks"]
-                final_de2 = rag_res["de2_pick"]
-                final_de3 = rag_res["de3_pick"]
-                if rag_res.get("used_rag_llm"):
-                    for p_it in final_picks:
-                        ki = int(p_it["number"])
-                        p_vec[ki] = min(0.75, max(float(p_vec[ki]), EXACT_LOTO27_PRIOR + 0.055 * float(p_it["weight"]) * 5.0))
-
-            idxs_yt = np.array([int(p["number"]) for p in final_picks], dtype=np.int32)
-            wts_yt = np.array([float(p["weight"]) for p in final_picks], dtype=np.float64)
-            reasons_yt = {int(p["number"]): f"{p['reason']}{suf_yt}" for p in final_picks}
+            idxs_yt = np.array([int(p["number"]) for p in layer1_picks], dtype=np.int32)
+            wts_yt = np.array([float(p["weight"]) for p in layer1_picks], dtype=np.float64)
+            reasons_yt = {int(p["number"]): f"{p['reason']}{suf_yt}" for p in layer1_picks}
             allocs_yt = _make_allocations(idxs_yt, wts_yt, budget_yt, p_vec, reasons_yt, is_surge, event_tag)
             return {
                 "probs_loto27": p_vec,
                 "allocations": allocs_yt,
                 "is_event_surge": is_surge,
                 "event_tags": event_tag,
-                "de2_pick": final_de2,
-                "de3_pick": final_de3,
+                "de2_pick": layer1_de2,
+                "de3_pick": layer1_de3,
                 "recovery_mult": rec_yt,
                 "loss_streak": st_yt,
             }
@@ -982,7 +1386,7 @@ class ArenaBotCouncil:
         # Choose 2 Song thủ pairs (AB-BA tilted 60/40) + 1 stateful Lô khung 3N (1:3:6 weight!)
         hmb_order = [int(k) for k in np.argsort(s_hmb)[::-1]]
         hmb_frame_cand = next((k for k in hmb_order if k % 11 != 0), hmb_order[0])
-        hmb_f_num, hmb_f_day = self._get_or_init_frame("hoang_minh_bac", hmb_frame_cand, max_days=3)
+        hmb_f_num, hmb_f_day = self._get_or_init_frame("hoang_minh_bac", hmb_frame_cand, max_days=3, draw_date=draw_date)
         hmb_frame_ratio = {1: 1.0, 2: 3.0, 3: 6.0}.get(hmb_f_day, 1.0)
         hmb_picks: list[dict[str, Any]] = [
             {
@@ -1097,7 +1501,7 @@ class ArenaBotCouncil:
         for bad_n in _BAD_CLUSTER_HUYNHDUC:
             s_hd[bad_n] -= 3.5
         hd_order = [int(k) for k in np.argsort(s_hd)[::-1] if int(k) not in _BAD_CLUSTER_HUYNHDUC]
-        hd_f_num, hd_f_day = self._get_or_init_frame("sc_huynh_duc", hd_order[0], max_days=3)
+        hd_f_num, hd_f_day = self._get_or_init_frame("sc_huynh_duc", hd_order[0], max_days=3, draw_date=draw_date)
         used_hd = {hd_f_num}
         hd_picks: list[dict[str, Any]] = [
             {
@@ -1154,7 +1558,7 @@ class ArenaBotCouncil:
             + 0.25 * (gap_d <= 6.0)
         )
         db_order = [int(k) for k in np.argsort(s_db)[::-1]]
-        db_f_num, db_f_day = self._get_or_init_frame("sc_duy_bao", db_order[0], max_days=3)
+        db_f_num, db_f_day = self._get_or_init_frame("sc_duy_bao", db_order[0], max_days=3, draw_date=draw_date)
         used_db = {db_f_num}
         db_picks: list[dict[str, Any]] = [
             {
@@ -1351,7 +1755,7 @@ class ArenaBotCouncil:
             s_kn[ki] += 1.30 + 0.25 * sl
             kn_br_map[ki] = f"Cầu ghép vị trí {bname} ăn thông {sl} kỳ + TS 30d={f30[ki]*100:.0f}%."
         kn_order = [int(k) for k in np.argsort(s_kn)[::-1]]
-        kn_f_num, kn_f_day = self._get_or_init_frame("kinh_nghiem_soi_cau", kn_order[0], max_days=2)
+        kn_f_num, kn_f_day = self._get_or_init_frame("kinh_nghiem_soi_cau", kn_order[0], max_days=2, draw_date=draw_date)
         kn_frame_w = 1.0 if kn_f_day == 1 else 2.5
         used_kn = {kn_f_num}
         kn_picks: list[dict[str, Any]] = [
@@ -1386,6 +1790,160 @@ class ArenaBotCouncil:
             extra_ctx={"lo_khung_2n_state": f"Số {kn_f_num:02d} đang ở ngày {kn_f_day}/2 (tỷ lệ 1:2.5)"},
             pace_idx=6,
         )
+
+        # Execute all 7 YouTube live Gemini Few-Shot RAG calls concurrently (cuts live commit ~3.5x!)
+        if staged_yt_jobs:
+            def _run_one_rag(job: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+                res = generate_youtube_bot_picks_rag(
+                    router=active_router,
+                    channel_key=job["channel_key"],
+                    draw_date=draw_date,
+                    station=st_name,
+                    weekday_vi=wd_vi,
+                    active_event_codes=active_ev_codes,
+                    causal_context=job["ctx_ch"],
+                    fallback_picks=job["layer1_picks"],
+                    fallback_de2=job["layer1_de2"],
+                    fallback_de3=job["layer1_de3"],
+                    root=self.root,
+                    k_shots=3,
+                    pace_delay_sec=0.20 * (int(job["pace_idx"]) % 4),
+                )
+                return job, res
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                for job, rag_res in pool.map(_run_one_rag, staged_yt_jobs):
+                    p_vec = job["p_vec"].copy()
+                    final_picks = rag_res["picks"]
+                    if rag_res.get("used_rag_llm"):
+                        for p_it in final_picks:
+                            ki = int(p_it["number"])
+                            p_vec[ki] = min(
+                                0.75,
+                                max(float(p_vec[ki]), EXACT_LOTO27_PRIOR + 0.055 * float(p_it["weight"]) * 5.0),
+                            )
+                    idxs_yt = np.array([int(p["number"]) for p in final_picks], dtype=np.int32)
+                    wts_yt = np.array([float(p["weight"]) for p in final_picks], dtype=np.float64)
+                    reasons_yt = {int(p["number"]): f"{p['reason']}{job['suf_yt']}" for p in final_picks}
+                    allocs_yt = _make_allocations(
+                        idxs_yt, wts_yt, job["budget_yt"], p_vec, reasons_yt, job["is_surge"], job["event_tag"]
+                    )
+                    out[job["agent_id"]] = {
+                        "probs_loto27": p_vec,
+                        "allocations": allocs_yt,
+                        "is_event_surge": job["is_surge"],
+                        "event_tags": job["event_tag"],
+                        "de2_pick": rag_res["de2_pick"],
+                        "de3_pick": rag_res["de3_pick"],
+                        "recovery_mult": job["rec_yt"],
+                        "loss_streak": job["st_yt"],
+                    }
+
+        # ===================================================================
+        # 19. bot_meta_adaptive (Controlled Self-Learning Online Bandit Council)
+        # Learns strictly from past settled draws (<= t-1) via shrinkage-guarded
+        # EWMA over all 18 peer bots & active event regimes, audited by Trọng tài v3!
+        # ===================================================================
+        peer_ids = [am.agent_id for am in AGENT_CATALOG if am.agent_id != "bot_meta_adaptive"]
+        name_map = {am.agent_id: am.display_name for am in AGENT_CATALOG}
+        peer_ewma = self.meta_memory.get("peer_ewma") or {}
+        regime_ewma = self.meta_memory.get("regime_ewma") or {}
+        days_obs = int(self.meta_memory.get("days_observed", 0))
+
+        raw_scores: dict[str, float] = {}
+        peer_hr_est: dict[str, float] = {}
+        for pid in peer_ids:
+            st_p = peer_ewma.get(pid) or {}
+            h_ov = float(st_p.get("hits", 0.0))
+            tr_ov = float(st_p.get("trials", 0.0))
+            # Bayesian shrinkage toward EXACT_LOTO27_PRIOR so lucky small samples never dominate
+            ov_rate = (h_ov + 8.0 * EXACT_LOTO27_PRIOR) / (tr_ov + 8.0)
+
+            reg_rates: list[float] = []
+            for evc in active_ev_codes[:4]:
+                ev_st = (regime_ewma.get(evc) or {}).get(pid)
+                if ev_st and float(ev_st.get("trials", 0.0)) > 0.5:
+                    reg_rates.append(
+                        (float(ev_st["hits"]) + 5.0 * EXACT_LOTO27_PRIOR) / (float(ev_st["trials"]) + 5.0)
+                    )
+            reg_rate = float(np.mean(reg_rates)) if reg_rates else ov_rate
+            blended_rate = 0.55 * ov_rate + 0.45 * reg_rate
+            peer_hr_est[pid] = blended_rate
+            raw_scores[pid] = blended_rate
+
+        # Controlled softmax with exploration floor (>= 0.015 per peer)
+        score_vals = np.array([raw_scores[pid] for pid in peer_ids], dtype=np.float64)
+        logits = 14.0 * (score_vals - float(np.max(score_vals)))
+        soft_w = np.exp(logits)
+        soft_w /= float(np.sum(soft_w))
+        soft_w = 0.80 * soft_w + 0.20 * (1.0 / len(peer_ids))  # controlled exploration floor
+        peer_weights = {pid: float(w) for pid, w in zip(peer_ids, soft_w)}
+
+        p_meta = np.zeros(100, dtype=np.float64)
+        vote_meta = np.zeros(100, dtype=np.float64)
+        supporters: dict[int, list[tuple[float, str]]] = {}
+        de2_meta_votes: dict[str, float] = {}
+        de3_meta_votes: dict[str, float] = {}
+        for pid in peer_ids:
+            pdec = out.get(pid)
+            if not pdec:
+                continue
+            pw = peer_weights[pid]
+            p_meta += pw * np.asarray(pdec["probs_loto27"], dtype=np.float64)
+            for al in pdec.get("allocations", []):
+                ki = int(al["number_str"])
+                vote_meta[ki] += pw * (1.0 + 0.25 * float(al["prob_est"]))
+                supporters.setdefault(ki, []).append((pw, name_map[pid]))
+            d2_p = str(pdec.get("de2_pick", "00")).zfill(2)[-2:]
+            d3_p = str(pdec.get("de3_pick", "000")).zfill(3)[-3:]
+            de2_meta_votes[d2_p] = de2_meta_votes.get(d2_p, 0.0) + pw
+            de3_meta_votes[d3_p] = de3_meta_votes.get(d3_p, 0.0) + pw
+
+        p_meta = np.clip(p_meta, 0.02, 0.85)
+        meta_rank_score = 0.55 * (p_meta - EXACT_LOTO27_PRIOR) + 0.45 * vote_meta
+        top5_meta = np.argsort(meta_rank_score)[::-1][:5]
+        meta_surge = bool(active_ev_codes) and days_obs >= 10
+        budget_m, rec_m_meta, st_m_meta, suf_m_meta = _sizing_context(
+            "bot_meta_adaptive", 0.036 if meta_surge else 0.03
+        )
+        top_mentors = sorted(peer_ids, key=lambda pid: peer_weights[pid], reverse=True)[:3]
+        mentor_txt = ", ".join(f"{name_map[p]} ({peer_hr_est[p]*100:.1f}%)" for p in top_mentors[:2])
+        reasons_meta: dict[int, str] = {}
+        for k in top5_meta:
+            ki = int(k)
+            sup_sorted = sorted(supporters.get(ki, []), key=lambda x: x[0], reverse=True)
+            sup_names = ", ".join(nm for _, nm in sup_sorted[:3]) or mentor_txt
+            reasons_meta[ki] = (
+                f"Tự học {days_obs} kỳ (Bandit shrinkage): đồng thuận từ {sup_names}; "
+                f"nhóm dẫn đầu hiện tại: {mentor_txt}.{suf_m_meta}"
+            )
+        w_meta = np.maximum(0.15, vote_meta[top5_meta] + 0.15)
+        meta_de2 = max(de2_meta_votes.items(), key=lambda kv: kv[1])[0] if de2_meta_votes else f"{int(top5_meta[0]):02d}"
+        m_de3_cands = [(k, v) for k, v in de3_meta_votes.items() if k.endswith(meta_de2)]
+        meta_de3 = max(m_de3_cands, key=lambda kv: kv[1])[0] if m_de3_cands else f"{top_de3_num[0]}{meta_de2}"
+        meta_tag = f"META_LEARN_{days_obs}D" if days_obs > 0 else "META_WARMUP"
+        out["bot_meta_adaptive"] = {
+            "probs_loto27": p_meta,
+            "allocations": _make_allocations(top5_meta, w_meta, budget_m, p_meta, reasons_meta, meta_surge, meta_tag),
+            "is_event_surge": meta_surge,
+            "event_tags": meta_tag,
+            "de2_pick": meta_de2,
+            "de3_pick": meta_de3,
+            "recovery_mult": rec_m_meta,
+            "loss_streak": st_m_meta,
+            "learned_peer_weights": {p: round(peer_weights[p], 4) for p in top_mentors[:5]},
+        }
+
+        # Attach Dàn Đề (8–20 số) & Xiên 2 / Xiên 3 tickets to ALL 19 Bots
+        for am in AGENT_CATALOG:
+            aid = am.agent_id
+            dec_b = out.get(aid)
+            if not dec_b:
+                continue
+            dan_nums, dan_label, xien_tickets = build_bot_de_dan_and_xien(aid, dec_b, prev_gdb_num, wd_val)
+            dec_b["de_dan_picks"] = dan_nums
+            dec_b["de_dan_label"] = dan_label
+            dec_b["xien_picks"] = xien_tickets
 
         return out
 

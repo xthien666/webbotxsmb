@@ -19,11 +19,19 @@ from src.arena.agents import (
     ARENA_DE2_WIN_PER_UNIT_CB,
     ARENA_DE3_UNIT_CB,
     ARENA_DE3_WIN_PER_UNIT_CB,
+    ARENA_DE_DAN_UNIT_CB,
+    ARENA_DE_DAN_WIN_PER_UNIT_CB,
     ARENA_LO2_POINT_CB,
     ARENA_LO2_WIN_PER_POINT_CB,
+    ARENA_XIEN2_WIN_PER_UNIT_CB,
+    ARENA_XIEN3_WIN_PER_UNIT_CB,
+    ARENA_XIEN_UNIT_CB,
     ArenaBotCouncil,
+    advance_runtime_state_on_settle,
     compute_de2_stake,
     compute_de3_stake,
+    compute_de_dan_stake,
+    compute_xien_stake,
     synthesize_consensus_board,
     synthesize_predicted_27_board,
 )
@@ -35,6 +43,8 @@ from src.arena.db import (
     fetch_leaderboard,
     get_db_path,
     init_db,
+    load_bot_runtime_states,
+    save_bot_runtime_states,
 )
 from src.arena.events_detector import (
     DetectedEvent,
@@ -43,7 +53,7 @@ from src.arena.events_detector import (
     find_causal_bridge_streaks,
 )
 from src.arena.llm_service import GeminiRouter, generate_daily_commentary_llm
-from src.arena.rule_dsl import get_cached_full_panel, invalidate_panel_cache
+from src.arena.rule_dsl import build_next_day_panel_fast, get_cached_full_panel, invalidate_panel_cache
 from src.data.events import build_events_table
 from src.data.schema import EXACT_LOTO27_PRIOR, WEEKDAY_TO_STATION, WEEKDAY_VI
 from src.evaluation.metrics import hit_at_k, lift_at_k, paired_logloss_pvalue
@@ -51,6 +61,48 @@ from src.features.builder import build_feature_panel
 from src.meta.fixed_share import FixedShareHedge, binary_log_loss_mean
 from src.strategy.ev_kelly import PayoutSpec
 from src.targets.definitions import build_targets
+
+
+ALL_TARGET_KINDS: tuple[str, ...] = ("lo2_nhay", "de2", "de3", "de_dan", "xien")
+
+
+def _apportion_xien_stakes(total_cb: float, tickets: list[dict[str, Any]]) -> list[float]:
+    """Split `total_cb` across Xiên 2/3 tickets as exact integer multiples of 1.000 cb."""
+    if not tickets:
+        return []
+    total_units = max(len(tickets), int(total_cb // ARENA_XIEN_UNIT_CB))
+    wts = np.array([max(0.05, float(t.get("weight", 1.0))) for t in tickets], dtype=np.float64)
+    wts /= float(wts.sum())
+    raw = total_units * wts
+    units = np.maximum(1, np.floor(raw).astype(np.int64))
+    diff = total_units - int(units.sum())
+    if diff > 0:
+        order = np.argsort(-(raw - units))
+        for pos in order[:diff]:
+            units[int(pos)] += 1
+    elif diff < 0:
+        order = np.argsort(-units)
+        for pos in order:
+            if diff >= 0:
+                break
+            if units[int(pos)] > 1:
+                units[int(pos)] -= 1
+                diff += 1
+    return [float(int(u) * ARENA_XIEN_UNIT_CB) for u in units]
+
+
+def _score_xien_ticket(ticket_str: str, y_any: np.ndarray) -> tuple[int, float]:
+    """Return (hit_binary, payout_multiplier) for a Xiên 2 ('AA-BB') or Xiên 3 ('AA-BB-CC') ticket."""
+    parts = [p.strip() for p in str(ticket_str).split("-") if p.strip().isdigit()]
+    if len(parts) < 2:
+        return 0, 0.0
+    hit = 1 if all(y_any[int(p)] > 0.5 for p in parts) else 0
+    mult = (
+        (ARENA_XIEN2_WIN_PER_UNIT_CB / ARENA_XIEN_UNIT_CB)
+        if len(parts) == 2
+        else (ARENA_XIEN3_WIN_PER_UNIT_CB / ARENA_XIEN_UNIT_CB)
+    )
+    return hit, mult
 
 
 def _classify_referee_label(
@@ -165,23 +217,23 @@ def seed_historical_arena(
     agent_ids = [am.agent_id for am in AGENT_CATALOG]
     payout_lo2 = PayoutSpec("lo2_nhay", ARENA_LO2_POINT_CB, ARENA_LO2_WIN_PER_POINT_CB, "count", "arena:lo2_27k_99k")
     mult_lo2 = ARENA_LO2_WIN_PER_POINT_CB / ARENA_LO2_POINT_CB
-    mult_de2 = ARENA_DE2_WIN_PER_UNIT_CB / ARENA_DE2_UNIT_CB   # 95.0 (1.000 cb ăn 95.000 cb)
-    mult_de3 = ARENA_DE3_WIN_PER_UNIT_CB / ARENA_DE3_UNIT_CB   # 900.0 (1.000 cb ăn 900.000 cb)
+    mult_de2 = ARENA_DE2_WIN_PER_UNIT_CB / ARENA_DE2_UNIT_CB           # 95.0 (1.000 cb ăn 95.000 cb)
+    mult_de3 = ARENA_DE3_WIN_PER_UNIT_CB / ARENA_DE3_UNIT_CB           # 900.0 (1.000 cb ăn 900.000 cb)
+    mult_de_dan = ARENA_DE_DAN_WIN_PER_UNIT_CB / ARENA_DE_DAN_UNIT_CB  # 95.0 (1.000 cb ăn 95.000 cb)
 
     council = ArenaBotCouncil(initial_cb=initial_cb, payout_spec_lo2=payout_lo2, root=root)
     council.warmup(X, lo2_any, lo2_count, de3_onehot, meta, start_idx)
 
-    # Active referee Fixed-Share EG across all 10 deterministic bots + E0
+    # Active referee Fixed-Share EG across ALL 19 Bots
     referee = FixedShareHedge(expert_names=agent_ids, eta=10.0, alpha_share=0.005, mode="eg", loss_kind="binary")
 
-    # Per-agent running state across primary lo2_nhay and secondary de2 / de3
+    # Per-agent running state across ALL 5 independent wallets (lo2_nhay / de2 / de3 / de_dan / xien)
     bankrolls = {aid: float(initial_cb) for aid in agent_ids}
     peaks = {aid: float(initial_cb) for aid in agent_ids}
     max_dds = {aid: 0.0 for aid in agent_ids}
     statuses = {aid: "ACTIVE" for aid in agent_ids}
     bankrupt_dates: dict[str, str | None] = {aid: None for aid in agent_ids}
 
-    # Separate independent wallets & loss streaks across all 3 targets (lo2_nhay / de2 / de3)
     lo2_streaks = {aid: 0 for aid in agent_ids}
     de2_cb = {aid: float(initial_cb) for aid in agent_ids}
     de2_peak = {aid: float(initial_cb) for aid in agent_ids}
@@ -191,19 +243,30 @@ def seed_historical_arena(
     de3_peak = {aid: float(initial_cb) for aid in agent_ids}
     de3_dd = {aid: 0.0 for aid in agent_ids}
     de3_streaks = {aid: 0 for aid in agent_ids}
+    dedan_cb = {aid: float(initial_cb) for aid in agent_ids}
+    dedan_peak = {aid: float(initial_cb) for aid in agent_ids}
+    dedan_dd = {aid: 0.0 for aid in agent_ids}
+    dedan_streaks = {aid: 0 for aid in agent_ids}
+    xien_cb = {aid: float(initial_cb) for aid in agent_ids}
+    xien_peak = {aid: float(initial_cb) for aid in agent_ids}
+    xien_dd = {aid: 0.0 for aid in agent_ids}
+    xien_streaks = {aid: 0 for aid in agent_ids}
 
     # Rolling histories for v3 referee metrics
     ll_hist: dict[str, list[float]] = {aid: [] for aid in agent_ids}
     h10_hist: dict[str, list[float]] = {aid: [] for aid in agent_ids}
-    pick_hits_hist: dict[str, list[tuple[int, int, bool]]] = {aid: [] for aid in agent_ids}  # (hits, trials, is_surge)
+    pick_hits_hist: dict[str, list[tuple[int, int, bool]]] = {aid: [] for aid in agent_ids}
     de2_hits_hist: dict[str, list[int]] = {aid: [] for aid in agent_ids}
     de3_hits_hist: dict[str, list[int]] = {aid: [] for aid in agent_ids}
+    dedan_hits_hist: dict[str, list[int]] = {aid: [] for aid in agent_ids}
+    xien_hits_hist: dict[str, list[tuple[int, int]]] = {aid: [] for aid in agent_ids}
 
     alloc_rows: list[tuple[Any, ...]] = []
     event_rows: list[tuple[Any, ...]] = []
     commit_rows: list[tuple[Any, ...]] = []
     port_rows: list[tuple[Any, ...]] = []
     board_rows: list[tuple[Any, ...]] = []
+    prob_rows: list[tuple[Any, ...]] = []
 
     # Pre-check bridge streaks only on the last 45 days for ultra-fast seeding (< 3 seconds total!)
     bridge_start = max(start_idx, n_total - 45)
@@ -306,8 +369,17 @@ def seed_historical_arena(
         expert_probs = np.vstack([decisions[aid]["probs_loto27"] for aid in agent_ids])
         day_losses = [binary_log_loss_mean(decisions[aid]["probs_loto27"], y_any_t) for aid in agent_ids]
         for idx_a, aid in enumerate(agent_ids):
-            ll_hist[aid].append(day_losses[idx_a])
-            h10_hist[aid].append(hit_at_k(decisions[aid]["probs_loto27"], y_any_t, 10))
+            ll_val = float(day_losses[idx_a])
+            h10_val = float(hit_at_k(decisions[aid]["probs_loto27"], y_any_t, 10))
+            ll_hist[aid].append(ll_val)
+            h10_hist[aid].append(h10_val)
+            # Store exact logloss & hit@10 for all 365 days (and compact probs for last 5 days) for exact live settle_draw v3 audit
+            p_str = (
+                json.dumps([round(float(v), 5) for v in decisions[aid]["probs_loto27"]])
+                if t >= n_total - 5
+                else ""
+            )
+            prob_rows.append((d_str, aid, p_str, round(ll_val, 7), round(h10_val, 5)))
         e0_ll = np.asarray(ll_hist["bot_e0_random"], dtype=np.float64)
 
         mart_pnl: float | None = None
@@ -476,7 +548,95 @@ def seed_historical_arena(
                 )
             )
 
-            # Save daily de2 & de3 snapshots for last 30 days (for clean 15-day history) + weekly earlier (for equity curve)
+            # Separate Dàn Đề 8–20 số wallet (1k/số, trúng ăn 95k) — independent balance & recovery
+            dan_nums: list[str] = dec.get("de_dan_picks") or [dec["de2_pick"]]
+            dan_label: str = str(dec.get("de_dan_label") or f"Dàn Đề {len(dan_nums)} số")
+            per_dan_cb, total_dan_cb, dan_mult_used = compute_de_dan_stake(
+                dedan_cb[aid], initial_cb, dedan_streaks[aid], len(dan_nums)
+            )
+            dan_hit_any = 0
+            dan_gross_tot = 0.0
+            dan_debt_note = (
+                f" [Đang vay âm {dedan_cb[aid]:,.0f} cb · gỡ ×{dan_mult_used:.2f}]"
+                if dedan_cb[aid] < 0.0
+                else (f" [Tăng cược gỡ ×{dan_mult_used:.2f}]" if dan_mult_used > 1.05 else "")
+            )
+            for d_ns in dan_nums:
+                dh = int(y_de2_t[int(d_ns)] > 0.5)
+                dg = per_dan_cb * dh * mult_de_dan
+                dp = dg - per_dan_cb
+                if dh > 0:
+                    dan_hit_any = 1
+                dan_gross_tot += dg
+                if t >= n_total - 30:
+                    alloc_rows.append(
+                        (
+                            d_str,
+                            aid,
+                            "de_dan",
+                            d_ns,
+                            round(per_dan_cb, 0),
+                            dh,
+                            round(dg, 0),
+                            round(dp, 0),
+                            0.01,
+                            int(dec["is_event_surge"]),
+                            str(dec["event_tags"]),
+                            f"{dan_label} — đặt {per_dan_cb:,.0f} cb/số (1k ăn 95k).{dan_debt_note}",
+                        )
+                    )
+            dan_pnl = dan_gross_tot - total_dan_cb
+            dedan_cb[aid] = dedan_cb[aid] + dan_pnl
+            dedan_streaks[aid] = 0 if dan_hit_any > 0 else (dedan_streaks[aid] + 1)
+            dedan_peak[aid] = max(dedan_peak[aid], dedan_cb[aid])
+            dedan_dd[aid] = max(
+                dedan_dd[aid], (dedan_peak[aid] - dedan_cb[aid]) / max(dedan_peak[aid], initial_cb, 1e-9)
+            )
+            dedan_hits_hist[aid].append(dan_hit_any)
+
+            # Separate Xiên 2 (1k ăn 17k) & Xiên 3 (1k ăn 65k) wallet — independent balance & recovery
+            x_tickets: list[dict[str, Any]] = dec.get("xien_picks") or []
+            x_budget, x_mult_used = compute_xien_stake(xien_cb[aid], initial_cb, xien_streaks[aid], max(1, len(x_tickets)))
+            x_stakes = _apportion_xien_stakes(x_budget, x_tickets)
+            x_pnl_tot = 0.0
+            x_hits_day = 0
+            x_debt_note = (
+                f" [Đang vay âm {xien_cb[aid]:,.0f} cb · gỡ ×{x_mult_used:.2f}]"
+                if xien_cb[aid] < 0.0
+                else (f" [Tăng cược gỡ ×{x_mult_used:.2f}]" if x_mult_used > 1.05 else "")
+            )
+            for tk_obj, tk_stake in zip(x_tickets, x_stakes):
+                t_str = str(tk_obj["ticket"])
+                xh, x_pay_mult = _score_xien_ticket(t_str, y_any_t)
+                xg = tk_stake * xh * x_pay_mult
+                xp = xg - tk_stake
+                x_pnl_tot += xp
+                if xh > 0:
+                    x_hits_day += 1
+                if t >= n_total - 30:
+                    alloc_rows.append(
+                        (
+                            d_str,
+                            aid,
+                            "xien",
+                            t_str,
+                            round(tk_stake, 0),
+                            xh,
+                            round(xg, 0),
+                            round(xp, 0),
+                            0.056 if tk_obj.get("kind") == "xien2" else 0.013,
+                            int(dec["is_event_surge"]),
+                            str(dec["event_tags"]),
+                            f"{tk_obj.get('reason', 'Xiên 2/3')} (đặt {tk_stake:,.0f} cb).{x_debt_note}",
+                        )
+                    )
+            xien_cb[aid] = xien_cb[aid] + x_pnl_tot
+            xien_streaks[aid] = 0 if x_hits_day > 0 else (xien_streaks[aid] + 1)
+            xien_peak[aid] = max(xien_peak[aid], xien_cb[aid])
+            xien_dd[aid] = max(xien_dd[aid], (xien_peak[aid] - xien_cb[aid]) / max(xien_peak[aid], initial_cb, 1e-9))
+            xien_hits_hist[aid].append((x_hits_day, max(1, len(x_tickets))))
+
+            # Save daily de2, de3, de_dan & xien snapshots for last 30 days + weekly earlier
             if t >= n_total - 30 or (t - start_idx) % 7 == 0:
                 d2_hr = float(np.mean(de2_hits_hist[aid])) if de2_hits_hist[aid] else 0.0
                 d2_hr30 = float(np.mean(de2_hits_hist[aid][-30:])) if de2_hits_hist[aid] else 0.0
@@ -540,9 +700,84 @@ def seed_historical_arena(
                     )
                 )
 
-        # Update referee & council AFTER observing day t outcome
+                dd_hr = float(np.mean(dedan_hits_hist[aid])) if dedan_hits_hist[aid] else 0.0
+                dd_hr30 = float(np.mean(dedan_hits_hist[aid][-30:])) if dedan_hits_hist[aid] else 0.0
+                dd_roi = (dedan_cb[aid] - initial_cb) / initial_cb
+                dd_lbl = (
+                    f"Vay âm Dàn Đề ({dedan_cb[aid]:,.0f} cb)"
+                    if dedan_cb[aid] < 0.0
+                    else f"Dàn Đề {len(dan_nums)} số (1k ăn 95k)"
+                )
+                port_rows.append(
+                    (
+                        d_str,
+                        aid,
+                        "de_dan",
+                        round(dedan_cb[aid], 0),
+                        round(dan_pnl, 0),
+                        round(dd_roi, 6),
+                        round(dedan_dd[aid], 6),
+                        round(float(referee.weights[idx_a]), 6),
+                        0.0,
+                        1.0,
+                        round(dd_hr / max(0.01 * len(dan_nums), 0.01), 4) if dedan_hits_hist[aid] else 1.0,
+                        round(dd_hr30, 5),
+                        round(dd_hr, 5),
+                        round(dd_hr, 5),
+                        0.0,
+                        0,
+                        1.0,
+                        dd_lbl,
+                    )
+                )
+
+                xh_all = sum(h for h, _ in xien_hits_hist[aid])
+                xtr_all = sum(tr for _, tr in xien_hits_hist[aid])
+                xh_30 = sum(h for h, _ in xien_hits_hist[aid][-30:])
+                xtr_30 = sum(tr for _, tr in xien_hits_hist[aid][-30:])
+                x_hr = (xh_all / xtr_all) if xtr_all > 0 else 0.0
+                x_hr30 = (xh_30 / xtr_30) if xtr_30 > 0 else 0.0
+                x_roi = (xien_cb[aid] - initial_cb) / initial_cb
+                x_lbl = (
+                    f"Vay âm Xiên ({xien_cb[aid]:,.0f} cb)"
+                    if xien_cb[aid] < 0.0
+                    else "Xiên 2 (1 ăn 17) & Xiên 3 (1 ăn 65)"
+                )
+                port_rows.append(
+                    (
+                        d_str,
+                        aid,
+                        "xien",
+                        round(xien_cb[aid], 0),
+                        round(x_pnl_tot, 0),
+                        round(x_roi, 6),
+                        round(xien_dd[aid], 6),
+                        round(float(referee.weights[idx_a]), 6),
+                        0.0,
+                        1.0,
+                        round(x_hr / 0.055, 4) if xtr_all > 0 else 1.0,
+                        round(x_hr30, 5),
+                        round(x_hr, 5),
+                        round(x_hr, 5),
+                        0.0,
+                        0,
+                        1.0,
+                        x_lbl,
+                    )
+                )
+
+        # Update referee & council AFTER observing day t outcome (incl. Bot #19 self-learning)
         referee.update(expert_probs, y_any_t)
-        council.update_after_draw(y_any_t, y_cnt_t, y_de3_t, meta_row, t, martingale_pnl_cb=mart_pnl)
+        council.update_after_draw(
+            y_any_t,
+            y_cnt_t,
+            y_de3_t,
+            meta_row,
+            t,
+            martingale_pnl_cb=mart_pnl,
+            decisions_day=decisions,
+            active_event_codes=[e.event_code for e in events_t],
+        )
 
     # Bulk write to SQLite
     conn.executemany(
@@ -581,6 +816,14 @@ def seed_historical_arena(
         """,
         board_rows,
     )
+    conn.executemany(
+        """
+        INSERT OR REPLACE INTO daily_bot_probs (
+            draw_date, agent_id, probs_json, logloss, hit_at_10
+        ) VALUES (?, ?, ?, ?, ?)
+        """,
+        prob_rows,
+    )
     for aid in agent_ids:
         conn.execute(
             """
@@ -589,10 +832,11 @@ def seed_historical_arena(
             """,
             (round(bankrolls[aid], 0), round(peaks[aid], 0), round(max_dds[aid], 6), statuses[aid], bankrupt_dates[aid], aid),
         )
+    last_date = str(draws["draw_date"].iloc[-1])
+    save_bot_runtime_states(conn, last_date, council.export_runtime_state())
     conn.commit()
 
     # Generate daily commentary for latest settled draw
-    last_date = str(draws["draw_date"].iloc[-1])
     last_gdb = str(draws["gdb"].iloc[-1])
     lb = fetch_leaderboard(conn, target_kind="lo2_nhay")
     evs_last = fetch_daily_events(conn, last_date)
@@ -626,6 +870,8 @@ def seed_historical_arena(
         "debt_agents_lo2": [aid for aid, bal in bankrolls.items() if bal < 0.0],
         "debt_agents_de2": [aid for aid, bal in de2_cb.items() if bal < 0.0],
         "debt_agents_de3": [aid for aid, bal in de3_cb.items() if bal < 0.0],
+        "debt_agents_de_dan": [aid for aid, bal in dedan_cb.items() if bal < 0.0],
+        "debt_agents_xien": [aid for aid, bal in xien_cb.items() if bal < 0.0],
         "top3": [{"rank": r["rank"], "agent_id": r["agent_id"], "ending_cb": r["ending_cb"], "roi_pct": round(r["cumulative_roi"] * 100, 2)} for r in lb[:3]],
     }
 
@@ -638,55 +884,46 @@ def commit_next_draw(
 ) -> dict[str, Any]:
     """
     Generate strictly causal allocations for the upcoming draw (17:00 Commit Lock):
-      - Detects all 8 in-data events (<= last draw) + causal bridge streaks
-      - Fetches public RSS + Open-Meteo Hanoi weather + lunar date + any custom user events
-      - Runs all 11 Bots (including live bot_event_llm via Gemini lite tier)
-      - Computes SHA-256 commitment hash and stores as status='LOCKED'
+      - Reuses disk-cached feature panel + fast incremental 1-day extension (<0.4s prep)
+      - Loads exact persistent `bot_runtime_state` from SQLite (YouTube multi-day frames, Martingale, Bot #19 memory)
+      - Runs all 19 Bots across ALL 5 targets (Lô / Đề / 3 càng / Dàn Đề / Xiên 2-3) with parallel live Gemini RAG
+      - Persists `daily_bot_probs` for exact v3 settlement & locks SHA-256 commitment
     """
     target_db = db_path or get_db_path(root)
     if not target_db.exists():
         seed_historical_arena(root, n_days=365, db_path=target_db)
 
-    draws = pd.read_parquet(root / "data" / "processed" / "draws.parquet").sort_values("draw_date").reset_index(drop=True)
+    base_panel = get_cached_full_panel(root)
+    draws = base_panel["draws"]
     last_date_str = str(draws["draw_date"].iloc[-1])
     next_dt = datetime.strptime(last_date_str, "%Y-%m-%d").date() + timedelta(days=1)
     target_date = for_date or next_dt.strftime("%Y-%m-%d")
     wd = datetime.strptime(target_date, "%Y-%m-%d").date().weekday()
 
-    # Build strictly causal extended panel by appending a placeholder row for target_date
-    placeholder = draws.iloc[-1].copy()
-    placeholder["draw_date"] = target_date
-    placeholder["weekday"] = wd
-    placeholder["weekday_vi"] = WEEKDAY_VI[wd]
-    placeholder["station"] = WEEKDAY_TO_STATION[wd]
-    placeholder["regime_id"] = "pneumatic_2017plus"
-    draws_ext = pd.concat([draws, pd.DataFrame([placeholder])], ignore_index=True)
-    events_ext = build_events_table(draws_ext)
-
-    X_base, y_loto_any, _, base_names, meta_ext = build_feature_panel(draws_ext, events_ext)
-    X_br, br_names = build_extended_bridge_features(draws_ext)
-    X_ext = np.concatenate([X_base, X_br], axis=-1)
-    feat_names = base_names + br_names
-    feat_idx = {nm: i for i, nm in enumerate(feat_names)}
-    t_dict = build_targets(draws_ext, include_xien2=False)
-
-    next_idx = len(draws_ext) - 1
+    # Fast incremental 1-day extension from disk-cached feature panel
+    ext = build_next_day_panel_fast(root, target_date)
+    draws_ext = ext["draws_ext"]
+    X_ext = ext["X_ext"]
+    y_loto_any = ext["y_loto_any"]
+    lo2_count_ext = ext["lo2_count"]
+    de3_onehot_ext = ext["de3_onehot"]
+    feat_idx = ext["feat_idx"]
+    meta_ext = ext["meta_ext"]
+    next_idx = ext["next_idx"]
     meta_row = meta_ext.iloc[next_idx]
 
     conn = connect_db(target_db)
-    # Read current bankrolls & statuses from DB
+    ensure_schema(conn)
     ag_rows = conn.execute("SELECT agent_id, current_cb, status, initial_cb FROM agents").fetchall()
     bankrolls = {r["agent_id"]: float(r["current_cb"]) for r in ag_rows}
     statuses = {r["agent_id"]: str(r["status"]) for r in ag_rows}
     initial_cb = float(ag_rows[0]["initial_cb"]) if ag_rows else 10_000_000.0
 
-    # Read any custom user events injected for target_date
     custom_rows = conn.execute(
         "SELECT title, detail FROM custom_user_events WHERE draw_date = ? ORDER BY id DESC",
         (target_date,),
     ).fetchall()
 
-    # Detect all events strictly <= t-1 + external live events + custom events
     streaks = find_causal_bridge_streaks(draws_ext, next_idx, lookback=60, min_streak=3)
     in_events = detect_indata_events_for_day(X_ext[next_idx], feat_idx, meta_row, next_idx, bridge_streak_numbers=streaks)
     ext_events = fetch_external_daily_events(target_date) if fetch_external else []
@@ -707,9 +944,15 @@ def commit_next_draw(
     lo2_streaks = _fetch_loss_streaks(conn, "lo2_nhay", agent_ids)
     de2_streaks = _fetch_loss_streaks(conn, "de2", agent_ids)
     de3_streaks = _fetch_loss_streaks(conn, "de3", agent_ids)
+    dedan_streaks = _fetch_loss_streaks(conn, "de_dan", agent_ids)
+    xien_streaks = _fetch_loss_streaks(conn, "xien", agent_ids)
 
+    # Restore exact persistent runtime state (multi-day YouTube frames, Martingale, Meta-Bot #19 memory) from SQLite!
+    saved_runtime = load_bot_runtime_states(conn)
     council = ArenaBotCouncil(initial_cb=initial_cb, root=root)
-    council.warmup(X_ext, y_loto_any, t_dict["lo2_count"], t_dict["de3_onehot"], meta_ext, next_idx)
+    council.load_runtime_state(saved_runtime)
+    council.warmup(X_ext, y_loto_any, lo2_count_ext, de3_onehot_ext, meta_ext, next_idx)
+
     router = GeminiRouter(root)
     decisions = council.decide_all_bots(
         X_day=X_ext[next_idx],
@@ -747,6 +990,8 @@ def commit_next_draw(
             "allocations": decisions[aid]["allocations"],
             "de2_pick": decisions[aid]["de2_pick"],
             "de3_pick": decisions[aid]["de3_pick"],
+            "de_dan_picks": decisions[aid].get("de_dan_picks", []),
+            "xien_picks": [t["ticket"] for t in decisions[aid].get("xien_picks", [])],
             "predicted_prizes": predicted_boards[aid]["prizes"],
         }
         for aid in agent_ids
@@ -755,8 +1000,6 @@ def commit_next_draw(
     canonical, sha_hex = build_commitment_payload(target_date, nonce, entries_for_hash)
     now_iso = datetime.now().isoformat(timespec="seconds")
 
-    ensure_schema(conn)
-    # Replace any existing LOCKED commitment for target_date (never overwrite REVEALED!)
     existing = conn.execute("SELECT status FROM daily_commitments WHERE draw_date = ?", (target_date,)).fetchone()
     if existing and existing["status"] == "REVEALED":
         conn.close()
@@ -765,6 +1008,7 @@ def commit_next_draw(
     conn.execute("DELETE FROM daily_events WHERE draw_date = ?", (target_date,))
     conn.execute("DELETE FROM daily_allocations WHERE draw_date = ?", (target_date,))
     conn.execute("DELETE FROM daily_predicted_boards WHERE draw_date = ?", (target_date,))
+    conn.execute("DELETE FROM daily_bot_probs WHERE draw_date = ?", (target_date,))
 
     for ev in all_events:
         conn.execute(
@@ -772,13 +1016,21 @@ def commit_next_draw(
             (target_date, ev.event_code, ev.source_kind, ev.title, ev.detail, json.dumps(ev.affected_numbers, ensure_ascii=False), ev.severity),
         )
 
-    # Separate de2 & de3 bankrolls so each category allocates from its own portfolio
+    # Separate bankrolls across ALL 5 targets
     de2_lb_map = {r["agent_id"]: float(r["ending_cb"]) for r in fetch_leaderboard(conn, target_kind="de2")}
     de3_lb_map = {r["agent_id"]: float(r["ending_cb"]) for r in fetch_leaderboard(conn, target_kind="de3")}
+    dedan_lb_map = {r["agent_id"]: float(r["ending_cb"]) for r in fetch_leaderboard(conn, target_kind="de_dan")}
+    xien_lb_map = {r["agent_id"]: float(r["ending_cb"]) for r in fetch_leaderboard(conn, target_kind="xien")}
     cat_map = {am.agent_id: am.category for am in AGENT_CATALOG}
 
     for aid in agent_ids:
         dec = decisions[aid]
+        # Persist causal probs_loto27 for exact Trọng tài v3 settlement
+        conn.execute(
+            "INSERT OR REPLACE INTO daily_bot_probs (draw_date, agent_id, probs_json, logloss, hit_at_10) VALUES (?, ?, ?, NULL, NULL)",
+            (target_date, aid, json.dumps([round(float(v), 5) for v in dec["probs_loto27"]])),
+        )
+        # 1. Lô 2 số
         for al in dec["allocations"]:
             conn.execute(
                 """
@@ -799,7 +1051,7 @@ def commit_next_draw(
                     str(al["reasoning"]),
                 ),
             )
-        # Separate Đề 2 số (00-99, 1.000 cb ăn 95.000 cb) — always active, borrows negative credit & scales up to recover
+        # 2. Đề 2 số (1k ăn 95k)
         d2_nav = de2_lb_map.get(aid, initial_cb)
         d2_st = de2_streaks.get(aid, 0)
         d2_stake, d2_mult_used = compute_de2_stake(d2_nav, initial_cb, d2_st)
@@ -808,9 +1060,7 @@ def commit_next_draw(
             if d2_nav < 0.0
             else (f" · tăng cược gỡ ×{d2_mult_used:.2f} (trượt {d2_st} kỳ)" if d2_mult_used > 1.05 else "")
         )
-        d2_reason = (
-            f"Bạch thủ Đề 2 số (2 số cuối G.ĐB, 00–99) theo {cat_map[aid]} — đặt {d2_stake:,.0f} cb (1k ăn 95k){d2_extra}."
-        )
+        d2_reason = f"Bạch thủ Đề 2 số (2 số cuối G.ĐB, 00–99) theo {cat_map[aid]} — đặt {d2_stake:,.0f} cb (1k ăn 95k){d2_extra}."
         conn.execute(
             """
             INSERT INTO daily_allocations (
@@ -820,7 +1070,7 @@ def commit_next_draw(
             """,
             (target_date, aid, dec["de2_pick"], d2_stake, int(dec["is_event_surge"]), str(dec["event_tags"]), d2_reason),
         )
-        # Separate 3 càng Đề (000-999, 1.000 cb ăn 900.000 cb) — always active, borrows negative credit & scales up to recover
+        # 3. 3 càng Đề (1k ăn 900k)
         d3_nav = de3_lb_map.get(aid, initial_cb)
         d3_st = de3_streaks.get(aid, 0)
         d3_stake, d3_mult_used = compute_de3_stake(d3_nav, initial_cb, d3_st)
@@ -829,9 +1079,7 @@ def commit_next_draw(
             if d3_nav < 0.0
             else (f" · tăng cược gỡ ×{d3_mult_used:.2f} (trượt {d3_st} kỳ)" if d3_mult_used > 1.05 else "")
         )
-        d3_reason = (
-            f"Bạch thủ 3 càng Đề (3 số cuối G.ĐB, 000–999) ghép lồng trăm + Đề {dec['de2_pick']} — đặt {d3_stake:,.0f} cb (1k ăn 900k){d3_extra}."
-        )
+        d3_reason = f"Bạch thủ 3 càng Đề (3 số cuối G.ĐB, 000–999) ghép lồng trăm + Đề {dec['de2_pick']} — đặt {d3_stake:,.0f} cb (1k ăn 900k){d3_extra}."
         conn.execute(
             """
             INSERT INTO daily_allocations (
@@ -841,6 +1089,65 @@ def commit_next_draw(
             """,
             (target_date, aid, dec["de3_pick"], d3_stake, int(dec["is_event_surge"]), str(dec["event_tags"]), d3_reason),
         )
+        # 4. Dàn Đề 8–20 số (1k/số, ăn 95k)
+        dan_nums = dec.get("de_dan_picks") or [dec["de2_pick"]]
+        dan_label = str(dec.get("de_dan_label") or f"Dàn Đề {len(dan_nums)} số")
+        dd_nav = dedan_lb_map.get(aid, initial_cb)
+        dd_st = dedan_streaks.get(aid, 0)
+        per_dan_cb, _, dd_mult_used = compute_de_dan_stake(dd_nav, initial_cb, dd_st, len(dan_nums))
+        dd_extra = (
+            f" · đang vay âm quỹ Dàn Đề ({dd_nav:,.0f} cb), gỡ ×{dd_mult_used:.2f}"
+            if dd_nav < 0.0
+            else (f" · tăng cược gỡ ×{dd_mult_used:.2f}" if dd_mult_used > 1.05 else "")
+        )
+        for d_ns in dan_nums:
+            conn.execute(
+                """
+                INSERT INTO daily_allocations (
+                    draw_date, agent_id, target_kind, number_str, alloc_cb, hit_count,
+                    gross_return_cb, net_pnl_cb, prob_est, is_event_surge, event_tags, reasoning
+                ) VALUES (?, ?, 'de_dan', ?, ?, NULL, NULL, NULL, 0.01, ?, ?, ?)
+                """,
+                (
+                    target_date,
+                    aid,
+                    d_ns,
+                    round(per_dan_cb, 0),
+                    int(dec["is_event_surge"]),
+                    str(dec["event_tags"]),
+                    f"{dan_label} — đặt {per_dan_cb:,.0f} cb/số (1k ăn 95k){dd_extra}.",
+                ),
+            )
+        # 5. Xiên 2 (1 ăn 17) & Xiên 3 (1 ăn 65)
+        x_tickets = dec.get("xien_picks") or []
+        x_nav = xien_lb_map.get(aid, initial_cb)
+        x_st = xien_streaks.get(aid, 0)
+        x_budget, x_mult_used = compute_xien_stake(x_nav, initial_cb, x_st, max(1, len(x_tickets)))
+        x_stakes = _apportion_xien_stakes(x_budget, x_tickets)
+        x_extra = (
+            f" · đang vay âm quỹ Xiên ({x_nav:,.0f} cb), gỡ ×{x_mult_used:.2f}"
+            if x_nav < 0.0
+            else (f" · tăng cược gỡ ×{x_mult_used:.2f}" if x_mult_used > 1.05 else "")
+        )
+        for tk_obj, tk_stake in zip(x_tickets, x_stakes):
+            conn.execute(
+                """
+                INSERT INTO daily_allocations (
+                    draw_date, agent_id, target_kind, number_str, alloc_cb, hit_count,
+                    gross_return_cb, net_pnl_cb, prob_est, is_event_surge, event_tags, reasoning
+                ) VALUES (?, ?, 'xien', ?, ?, NULL, NULL, NULL, ?, ?, ?, ?)
+                """,
+                (
+                    target_date,
+                    aid,
+                    str(tk_obj["ticket"]),
+                    round(tk_stake, 0),
+                    0.056 if tk_obj.get("kind") == "xien2" else 0.013,
+                    int(dec["is_event_surge"]),
+                    str(dec["event_tags"]),
+                    f"{tk_obj.get('reason', 'Xiên 2/3')} — đặt {tk_stake:,.0f} cb{x_extra}.",
+                ),
+            )
 
     for aid in agent_ids:
         pb = predicted_boards[aid]
@@ -876,6 +1183,9 @@ def commit_next_draw(
         ),
     )
 
+    # Save any newly opened Day-1 YouTube frame states cleanly to SQLite so settle_draw knows the exact frame number
+    save_bot_runtime_states(conn, target_date, council.export_runtime_state())
+
     conn.execute(
         """
         INSERT OR REPLACE INTO daily_commitments (draw_date, committed_at, sha256_hash, nonce, status, revealed_at, payload_json)
@@ -899,8 +1209,12 @@ def commit_next_draw(
 
 def settle_draw(root: Path, draw_date: str, db_path: Path | None = None) -> dict[str, Any]:
     """
-    18:35 Settlement: verify SHA-256 commitment against actual XSMB draw in draws.parquet,
-    mark commitment REVEALED, settle cb PnL, check bankruptcy, and write daily commentary.
+    18:35 Settlement:
+      - Verifies SHA-256 commitment against actual XSMB draw in draws.parquet
+      - Settles ALL 5 independent wallets (lo2_nhay / de2 / de3 / de_dan / xien) with negative credit borrowing
+      - Recomputes EXACT Trọng tài v3 metrics (Fixed-Share EG weight update, delta_logloss_30d, paired_pvalue_all,
+        lift_at_10_30d, rolling hit_rate_30d/all, and Event vs Normal Fisher p-value) from `daily_bot_probs` & `daily_allocations`
+      - Advances persistent `bot_runtime_state` (YouTube frames, Martingale streak, Meta-Bot #19 self-learning memory)
     """
     invalidate_panel_cache()
     draws = pd.read_parquet(root / "data" / "processed" / "draws.parquet").sort_values("draw_date").reset_index(drop=True)
@@ -910,12 +1224,14 @@ def settle_draw(root: Path, draw_date: str, db_path: Path | None = None) -> dict
 
     t_dict = build_targets(match, include_xien2=False)
     y_cnt = t_dict["lo2_count"][0]
+    y_any = (y_cnt > 0.5).astype(np.float64)
     y_de2 = t_dict["de2_onehot"][0]
     y_de3 = t_dict["de3_onehot"][0]
     gdb_str = str(match["gdb"].iloc[0])
 
     target_db = db_path or get_db_path(root)
     conn = connect_db(target_db)
+    ensure_schema(conn)
     c_row = conn.execute("SELECT * FROM daily_commitments WHERE draw_date = ?", (draw_date,)).fetchone()
     if not c_row:
         conn.close()
@@ -928,83 +1244,227 @@ def settle_draw(root: Path, draw_date: str, db_path: Path | None = None) -> dict
         conn.close()
         raise RuntimeError(f"SHA-256 verification FAILED for {draw_date}! Commitment tampered.")
 
-    mult_lo2 = ARENA_LO2_WIN_PER_POINT_CB / ARENA_LO2_POINT_CB  # 99.000 / 27.000
-    mult_de2 = ARENA_DE2_WIN_PER_UNIT_CB / ARENA_DE2_UNIT_CB    # 95.000 / 1.000 = 95
-    mult_de3 = ARENA_DE3_WIN_PER_UNIT_CB / ARENA_DE3_UNIT_CB    # 900.000 / 1.000 = 900
+    mult_lo2 = ARENA_LO2_WIN_PER_POINT_CB / ARENA_LO2_POINT_CB          # 99k / 27k
+    mult_de2 = ARENA_DE2_WIN_PER_UNIT_CB / ARENA_DE2_UNIT_CB            # 95
+    mult_de3 = ARENA_DE3_WIN_PER_UNIT_CB / ARENA_DE3_UNIT_CB            # 900
+    mult_de_dan = ARENA_DE_DAN_WIN_PER_UNIT_CB / ARENA_DE_DAN_UNIT_CB   # 95
+
     allocs = conn.execute("SELECT * FROM daily_allocations WHERE draw_date = ?", (draw_date,)).fetchall()
-    pnl_by_target: dict[str, dict[str, float]] = {"lo2_nhay": {}, "de2": {}, "de3": {}}
-    hits_by_target: dict[str, dict[str, list[int]]] = {"lo2_nhay": {}, "de2": {}, "de3": {}}
+    pnl_by_target: dict[str, dict[str, float]] = {tk: {} for tk in ALL_TARGET_KINDS}
+    hits_by_target: dict[str, dict[str, list[int]]] = {tk: {} for tk in ALL_TARGET_KINDS}
+    peer_lo2_picks: dict[str, list[str]] = {}
 
     for al in allocs:
         tk = str(al["target_kind"])
-        num_i = int(al["number_str"])
+        aid_row = str(al["agent_id"])
+        ns = str(al["number_str"])
         if tk == "lo2_nhay":
+            num_i = int(ns)
             hc = int(round(float(y_cnt[num_i])))
             gross = float(al["alloc_cb"]) * hc * mult_lo2
+            peer_lo2_picks.setdefault(aid_row, []).append(ns.zfill(2)[-2:])
         elif tk == "de2":
+            num_i = int(ns)
             hc = int(y_de2[num_i] > 0.5)
             gross = float(al["alloc_cb"]) * hc * mult_de2
-        else:
+        elif tk == "de3":
+            num_i = int(ns)
             hc = int(y_de3[num_i] > 0.5)
             gross = float(al["alloc_cb"]) * hc * mult_de3
+        elif tk == "de_dan":
+            num_i = int(ns)
+            hc = int(y_de2[num_i] > 0.5)
+            gross = float(al["alloc_cb"]) * hc * mult_de_dan
+        elif tk == "xien":
+            hc, x_pay_mult = _score_xien_ticket(ns, y_any)
+            gross = float(al["alloc_cb"]) * hc * x_pay_mult
+        else:
+            continue
         net = gross - float(al["alloc_cb"])
         conn.execute(
             "UPDATE daily_allocations SET hit_count = ?, gross_return_cb = ?, net_pnl_cb = ? WHERE id = ?",
             (hc, round(gross, 0), round(net, 0), al["id"]),
         )
-        if tk in pnl_by_target:
-            aid_row = str(al["agent_id"])
-            pnl_by_target[tk][aid_row] = pnl_by_target[tk].get(aid_row, 0.0) + net
-            hits_by_target[tk].setdefault(aid_row, []).append(1 if hc > 0 else 0)
+        pnl_by_target[tk][aid_row] = pnl_by_target[tk].get(aid_row, 0.0) + net
+        hits_by_target[tk].setdefault(aid_row, []).append(1 if hc > 0 else 0)
 
-    # Settle ALL 3 independent wallets (lo2_nhay / de2 / de3) allowing negative credit borrowing (no 0 clamp!)
+    # --- EXACT Trọng tài v3 update from `daily_bot_probs` ---
+    agent_ids = [am.agent_id for am in AGENT_CATALOG]
     prev_lbs = {
         tk: {r["agent_id"]: r for r in fetch_leaderboard(conn, target_kind=tk)}
-        for tk in ("lo2_nhay", "de2", "de3")
+        for tk in ALL_TARGET_KINDS
     }
+    prob_rows_day = {
+        str(r["agent_id"]): r["probs_json"]
+        for r in conn.execute("SELECT agent_id, probs_json FROM daily_bot_probs WHERE draw_date = ?", (draw_date,)).fetchall()
+    }
+    expert_probs_list: list[np.ndarray] = []
+    for aid in agent_ids:
+        raw_p = prob_rows_day.get(aid)
+        if raw_p:
+            try:
+                p_arr = np.asarray(json.loads(raw_p), dtype=np.float64)
+                if p_arr.shape != (100,):
+                    p_arr = np.full(100, EXACT_LOTO27_PRIOR, dtype=np.float64)
+            except Exception:
+                p_arr = np.full(100, EXACT_LOTO27_PRIOR, dtype=np.float64)
+        else:
+            p_arr = np.full(100, EXACT_LOTO27_PRIOR, dtype=np.float64)
+        p_arr = np.clip(p_arr, 1e-4, 1.0 - 1e-4)
+        expert_probs_list.append(p_arr)
+        ll_val = float(binary_log_loss_mean(p_arr, y_any))
+        h10_val = float(hit_at_k(p_arr, y_any, 10))
+        conn.execute(
+            "INSERT OR REPLACE INTO daily_bot_probs (draw_date, agent_id, probs_json, logloss, hit_at_10) VALUES (?, ?, ?, ?, ?)",
+            (draw_date, aid, raw_p or json.dumps([round(float(v), 5) for v in p_arr]), round(ll_val, 7), round(h10_val, 5)),
+        )
+
+    # Restore Fixed-Share EG weights from previous settled day & step 1 exact day forward
+    referee = FixedShareHedge(expert_names=agent_ids, eta=10.0, alpha_share=0.005, mode="eg", loss_kind="binary")
+    prev_w = np.array(
+        [max(1e-6, float(prev_lbs["lo2_nhay"].get(aid, {}).get("v3_weight", 1.0 / len(agent_ids)))) for aid in agent_ids],
+        dtype=np.float64,
+    )
+    if float(prev_w.sum()) > 0.0:
+        referee.weights = prev_w / float(prev_w.sum())
+    referee.update(np.vstack(expert_probs_list), y_any)
+    new_v3_weights = {aid: float(referee.weights[i]) for i, aid in enumerate(agent_ids)}
+
+    # Load full settled logloss & hit@10 history per bot from `daily_bot_probs` (strictly <= draw_date)
+    ll_hist_db: dict[str, list[float]] = {aid: [] for aid in agent_ids}
+    h10_hist_db: dict[str, list[float]] = {aid: [] for aid in agent_ids}
+    for r in conn.execute(
+        "SELECT draw_date, agent_id, logloss, hit_at_10 FROM daily_bot_probs WHERE logloss IS NOT NULL AND draw_date <= ? ORDER BY draw_date ASC",
+        (draw_date,),
+    ).fetchall():
+        aid_p = str(r["agent_id"])
+        if aid_p in ll_hist_db:
+            ll_hist_db[aid_p].append(float(r["logloss"]))
+            h10_hist_db[aid_p].append(float(r["hit_at_10"] or 0.0))
+    e0_ll_arr = np.asarray(ll_hist_db.get("bot_e0_random") or [0.55], dtype=np.float64)
+
+    # Compute exact rolling 30d/all & Event-vs-Normal hit rates from settled `daily_allocations`
     for am in AGENT_CATALOG:
         aid = am.agent_id
-        for tk in ("lo2_nhay", "de2", "de3"):
+        my_ll_arr = np.asarray(ll_hist_db.get(aid) or e0_ll_arr, dtype=np.float64)
+        min_len = min(len(my_ll_arr), len(e0_ll_arr))
+        if min_len >= 2:
+            delta_ll_30 = float(np.mean(my_ll_arr[-min(30, min_len) :] - e0_ll_arr[-min(30, min_len) :]))
+            p_all = 1.0 if aid == "bot_e0_random" else paired_logloss_pvalue(my_ll_arr[-min_len:], e0_ll_arr[-min_len:])
+        else:
+            delta_ll_30 = 0.0
+            p_all = 1.0
+        my_h10 = h10_hist_db.get(aid) or []
+        lift10_30 = lift_at_k(float(np.mean(my_h10[-30:])), EXACT_LOTO27_PRIOR) if my_h10 else 1.0
+
+        # Exact Lô 2 số rolling stats from daily_allocations (strictly settled <= draw_date)
+        lo_rows = conn.execute(
+            """
+            SELECT draw_date, hit_count, is_event_surge
+            FROM daily_allocations
+            WHERE agent_id = ? AND target_kind = 'lo2_nhay' AND hit_count IS NOT NULL AND draw_date <= ?
+            ORDER BY draw_date ASC
+            """,
+            (aid, draw_date),
+        ).fetchall()
+        by_day_lo: dict[str, list[tuple[int, int]]] = {}
+        for lr in lo_rows:
+            by_day_lo.setdefault(str(lr["draw_date"]), []).append((1 if int(lr["hit_count"]) > 0 else 0, int(lr["is_event_surge"] or 0)))
+        lo_days_sorted = sorted(by_day_lo.keys())
+        tot_h = sum(h for d in lo_days_sorted for h, _ in by_day_lo[d])
+        tot_tr = sum(len(by_day_lo[d]) for d in lo_days_sorted)
+        last30_d = lo_days_sorted[-30:]
+        h30 = sum(h for d in last30_d for h, _ in by_day_lo[d])
+        tr30 = sum(len(by_day_lo[d]) for d in last30_d)
+        ev_h = sum(h for d in lo_days_sorted for h, is_s in by_day_lo[d] if is_s)
+        ev_tr = sum(1 for d in lo_days_sorted for _, is_s in by_day_lo[d] if is_s)
+        ev_days = sum(1 for d in lo_days_sorted if any(is_s for _, is_s in by_day_lo[d]))
+        nm_h = sum(h for d in lo_days_sorted for h, is_s in by_day_lo[d] if not is_s)
+        nm_tr = sum(1 for d in lo_days_sorted for _, is_s in by_day_lo[d] if not is_s)
+
+        hr_all_lo = (tot_h / tot_tr) if tot_tr > 0 else float(prev_lbs["lo2_nhay"].get(aid, {}).get("hit_rate_all", 0.0))
+        hr_30_lo = (h30 / tr30) if tr30 > 0 else hr_all_lo
+        hr_ev_lo = (ev_h / ev_tr) if ev_tr > 0 else 0.0
+        hr_nm_lo = (nm_h / nm_tr) if nm_tr > 0 else hr_all_lo
+        ev_p_lo = _event_vs_normal_pvalue(ev_h, ev_tr, nm_h, nm_tr)
+
+        for tk in ALL_TARGET_KINDS:
             prev = prev_lbs[tk].get(aid, {})
             cur_cb = float(prev.get("ending_cb", 10_000_000.0))
             init_cb = float(prev.get("initial_cb", 10_000_000.0))
-            peak_cb = max(init_cb, float(prev.get("peak_cb", init_cb)), cur_cb)
+            if tk == "lo2_nhay":
+                peak_cb = max(init_cb, float(prev.get("peak_cb", init_cb)), cur_cb)
+            else:
+                pk_row = conn.execute(
+                    "SELECT MAX(ending_cb) AS mx FROM daily_portfolio WHERE agent_id = ? AND target_kind = ? AND draw_date < ?",
+                    (aid, tk, draw_date),
+                ).fetchone()
+                hist_peak = float(pk_row["mx"]) if pk_row and pk_row["mx"] is not None else init_cb
+                peak_cb = max(init_cb, hist_peak, cur_cb)
             max_dd = float(prev.get("max_drawdown", 0.0))
             b_date = prev.get("bankrupt_date")
 
             d_pnl = pnl_by_target[tk].get(aid, 0.0)
-            new_cb = cur_cb + d_pnl  # allows negative balance (credit borrowing!)
+            new_cb = cur_cb + d_pnl  # allows negative credit borrowing
             peak_cb = max(peak_cb, new_cb)
             dd = (peak_cb - new_cb) / max(peak_cb, init_cb, 1e-9)
             max_dd = max(max_dd, dd)
             st = "DEBT" if new_cb < 0.0 else "ACTIVE"
             if new_cb < 0.0 and b_date is None:
                 b_date = draw_date
-
             cum_roi = (new_cb - init_cb) / max(init_cb, 1.0)
-            day_hr = (
-                float(np.mean(hits_by_target[tk][aid]))
-                if aid in hits_by_target[tk]
-                else float(prev.get("hit_rate_30d", 0.0))
-            )
+
             if tk == "lo2_nhay":
                 ref_lbl = _classify_referee_label(
-                    aid,
-                    st,
-                    cum_roi,
-                    float(prev.get("paired_pvalue_all", 1.0)),
-                    float(prev.get("delta_logloss_30d", 0.0)),
-                    30,
-                    ending_cb=new_cb,
+                    aid, st, cum_roi, p_all, delta_ll_30, max(tot_tr, 30), ending_cb=new_cb
                 )
                 conn.execute(
                     "UPDATE agents SET current_cb = ?, peak_cb = ?, max_drawdown = ?, status = ?, bankrupt_date = ? WHERE agent_id = ?",
                     (round(new_cb, 0), round(peak_cb, 0), round(max_dd, 6), st, b_date, aid),
                 )
-            elif tk == "de2":
-                ref_lbl = f"Vay âm Đề ({new_cb:,.0f} cb)" if new_cb < 0.0 else "Đề 2 số (00–99 · 1k ăn 95k)"
+                w_val = new_v3_weights[aid]
+                d_ll_val, p_val, lift_val = delta_ll_30, p_all, lift10_30
+                h30_val, hall_val, hnm_val, hev_val, evd_val, evp_val = (
+                    hr_30_lo, hr_all_lo, hr_nm_lo, hr_ev_lo, ev_days, ev_p_lo
+                )
             else:
-                ref_lbl = f"Vay âm 3 càng ({new_cb:,.0f} cb)" if new_cb < 0.0 else "3 càng Đề (000–999 · 1k ăn 900k)"
+                # Secondary wallets: compute exact 30d hit rate from daily_allocations
+                tk_rows = conn.execute(
+                    """
+                    SELECT draw_date, MAX(CASE WHEN hit_count > 0 THEN 1 ELSE 0 END) AS day_hit,
+                           SUM(CASE WHEN hit_count > 0 THEN 1 ELSE 0 END) AS sum_hit, COUNT(*) AS cnt_tr
+                    FROM daily_allocations
+                    WHERE agent_id = ? AND target_kind = ? AND hit_count IS NOT NULL AND draw_date <= ?
+                    GROUP BY draw_date ORDER BY draw_date ASC
+                    """,
+                    (aid, tk, draw_date),
+                ).fetchall()
+                if tk == "xien":
+                    th = sum(int(r["sum_hit"]) for r in tk_rows)
+                    ttr = sum(int(r["cnt_tr"]) for r in tk_rows)
+                    th30 = sum(int(r["sum_hit"]) for r in tk_rows[-30:])
+                    ttr30 = sum(int(r["cnt_tr"]) for r in tk_rows[-30:])
+                    hall_val = (th / ttr) if ttr > 0 else 0.0
+                    h30_val = (th30 / ttr30) if ttr30 > 0 else hall_val
+                else:
+                    hall_val = float(np.mean([int(r["day_hit"]) for r in tk_rows])) if tk_rows else 0.0
+                    h30_val = float(np.mean([int(r["day_hit"]) for r in tk_rows[-30:]])) if tk_rows else hall_val
+
+                w_val = new_v3_weights[aid]
+                d_ll_val, p_val = 0.0, 1.0
+                hnm_val, hev_val, evd_val, evp_val = hall_val, 0.0, 0, 1.0
+                if tk == "de2":
+                    lift_val = round(hall_val / 0.01, 4) if tk_rows else 1.0
+                    ref_lbl = f"Vay âm Đề ({new_cb:,.0f} cb)" if new_cb < 0.0 else "Đề 2 số (00–99 · 1k ăn 95k)"
+                elif tk == "de3":
+                    lift_val = round(hall_val / 0.001, 4) if tk_rows else 1.0
+                    ref_lbl = f"Vay âm 3 càng ({new_cb:,.0f} cb)" if new_cb < 0.0 else "3 càng Đề (000–999 · 1k ăn 900k)"
+                elif tk == "de_dan":
+                    lift_val = round(hall_val / 0.12, 4) if tk_rows else 1.0
+                    ref_lbl = f"Vay âm Dàn Đề ({new_cb:,.0f} cb)" if new_cb < 0.0 else "Dàn Đề 8–20 số (1k ăn 95k)"
+                else:
+                    lift_val = round(hall_val / 0.055, 4) if tk_rows else 1.0
+                    ref_lbl = f"Vay âm Xiên ({new_cb:,.0f} cb)" if new_cb < 0.0 else "Xiên 2 (1 ăn 17) & Xiên 3 (1 ăn 65)"
 
             conn.execute(
                 """
@@ -1023,19 +1483,33 @@ def settle_draw(root: Path, draw_date: str, db_path: Path | None = None) -> dict
                     round(d_pnl, 0),
                     round(cum_roi, 6),
                     round(max_dd, 6),
-                    float(prev.get("v3_weight", 1.0 / len(AGENT_CATALOG))),
-                    float(prev.get("delta_logloss_30d", 0.0)),
-                    float(prev.get("paired_pvalue_all", 1.0)),
-                    float(prev.get("lift_at_10_30d", 1.0)),
-                    round(day_hr, 5),
-                    float(prev.get("hit_rate_all", day_hr)),
-                    float(prev.get("normal_hit_rate", day_hr)),
-                    float(prev.get("event_hit_rate", 0.0)),
-                    int(prev.get("event_days_count", 0)),
-                    float(prev.get("event_vs_normal_p", 1.0)),
+                    round(w_val, 6),
+                    round(d_ll_val, 7),
+                    round(float(p_val), 5),
+                    round(float(lift_val), 4),
+                    round(h30_val, 5),
+                    round(hall_val, 5),
+                    round(hnm_val, 5),
+                    round(hev_val, 5),
+                    int(evd_val),
+                    round(evp_val, 5),
                     ref_lbl,
                 ),
             )
+
+    # Advance persistent `bot_runtime_state` (YouTube frames, Martingale streak, Bot #19 self-learning memory)
+    evs_day = fetch_daily_events(conn, draw_date)
+    active_ev_day = [str(e["event_code"]) for e in evs_day]
+    cur_runtime = load_bot_runtime_states(conn)
+    next_runtime = advance_runtime_state_on_settle(
+        db_states=cur_runtime,
+        draw_date=draw_date,
+        y_loto_any_day=y_any,
+        peer_picks_by_agent=peer_lo2_picks,
+        active_event_codes=active_ev_day,
+        martingale_pnl_cb=pnl_by_target["lo2_nhay"].get("bot_martingale"),
+    )
+    save_bot_runtime_states(conn, draw_date, next_runtime)
 
     now_iso = datetime.now().isoformat(timespec="seconds")
     conn.execute(
@@ -1045,7 +1519,6 @@ def settle_draw(root: Path, draw_date: str, db_path: Path | None = None) -> dict
     conn.commit()
 
     lb_new = fetch_leaderboard(conn, target_kind="lo2_nhay")
-    evs_day = fetch_daily_events(conn, draw_date)
     router = GeminiRouter(root)
     comm = generate_daily_commentary_llm(router, draw_date, lb_new, evs_day, draw_gdb=gdb_str)
     conn.execute(
@@ -1071,6 +1544,9 @@ def settle_draw(root: Path, draw_date: str, db_path: Path | None = None) -> dict
         "status": "REVEALED",
         "sha256_verified": True,
         "gdb": gdb_str,
+        "v3_weights_updated": True,
+        "runtime_state_updated": True,
+        "targets_settled": list(ALL_TARGET_KINDS),
         "commentary_headline": comm["headline"],
         "model_used": comm["model_used"],
     }

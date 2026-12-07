@@ -8,6 +8,9 @@ data/arena.db
 data/arena.db-wal
 data/arena.db-shm
 data/raw/
+data/processed/.panel_cache*
+data/youtube_personas/transcript_cache/
+transcript_cache/
 web/node_modules/
 web/dist/
 xsmb_project.zip
