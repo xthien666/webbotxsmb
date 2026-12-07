@@ -27,6 +27,7 @@ from src.arena.agents import (
     ARENA_XIEN3_WIN_PER_UNIT_CB,
     ARENA_XIEN_UNIT_CB,
     ArenaBotCouncil,
+    _is_big_win_day,
     advance_runtime_state_on_settle,
     compute_de2_stake,
     compute_de3_stake,
@@ -267,6 +268,10 @@ def seed_historical_arena(
     port_rows: list[tuple[Any, ...]] = []
     board_rows: list[tuple[Any, ...]] = []
     prob_rows: list[tuple[Any, ...]] = []
+    win_journal_rows: list[tuple[Any, ...]] = []
+    win_gap_counter: dict[tuple[str, str], int] = {
+        (aid, tk): 0 for aid in agent_ids for tk in ALL_TARGET_KINDS
+    }
 
     # Pre-check bridge streaks only on the last 45 days for ultra-fast seeding (< 3 seconds total!)
     bridge_start = max(start_idx, n_total - 45)
@@ -383,20 +388,40 @@ def seed_historical_arena(
         e0_ll = np.asarray(ll_hist["bot_e0_random"], dtype=np.float64)
 
         mart_pnl: float | None = None
+        actual_gdb_t = str(draws["gdb"].iloc[t])
+        ev_compact_t = [
+            {"code": ev.event_code, "title": ev.title, "detail": ev.detail[:140]}
+            for ev in events_t
+        ]
+        ev_compact_json_t = json.dumps(ev_compact_t, ensure_ascii=False)
+        peer_target_outcomes_day: dict[str, dict[str, dict[str, Any]]] = {tk: {} for tk in ALL_TARGET_KINDS}
+
         for idx_a, aid in enumerate(agent_ids):
             dec = decisions[aid]
 
             day_pnl = 0.0
+            day_stake_lo = 0.0
+            day_gross_lo = 0.0
             day_hits_bin = 0
             day_trials = len(dec["allocations"])
+            lo_win_picks: list[str] = []
+            lo_all_picks: list[str] = []
+            lo_win_reasons: list[str] = []
             for al in dec["allocations"]:
                 num_i = int(al["number_str"])
                 hc = int(round(float(y_cnt_t[num_i])))
-                gross = float(al["alloc_cb"]) * hc * mult_lo2
-                pnl = gross - float(al["alloc_cb"])
+                al_cb = float(al["alloc_cb"])
+                gross = al_cb * hc * mult_lo2
+                pnl = gross - al_cb
+                day_stake_lo += al_cb
+                day_gross_lo += gross
                 day_pnl += pnl
+                lo_all_picks.append(str(al["number_str"]))
                 if hc > 0:
                     day_hits_bin += 1
+                    lo_win_picks.append(f"{al['number_str']} (×{hc})")
+                    if len(lo_win_reasons) < 2 and al.get("reasoning"):
+                        lo_win_reasons.append(str(al["reasoning"]))
                 if t >= n_total - 60:
                     alloc_rows.append(
                         (
@@ -404,7 +429,7 @@ def seed_historical_arena(
                             aid,
                             "lo2_nhay",
                             al["number_str"],
-                            float(al["alloc_cb"]),
+                            al_cb,
                             hc,
                             round(gross, 0),
                             round(pnl, 0),
@@ -599,7 +624,12 @@ def seed_historical_arena(
             x_budget, x_mult_used = compute_xien_stake(xien_cb[aid], initial_cb, xien_streaks[aid], max(1, len(x_tickets)))
             x_stakes = _apportion_xien_stakes(x_budget, x_tickets)
             x_pnl_tot = 0.0
+            x_gross_tot = 0.0
+            x_stake_tot = 0.0
             x_hits_day = 0
+            x_win_picks: list[str] = []
+            x_all_picks: list[str] = []
+            x_win_reasons: list[str] = []
             x_debt_note = (
                 f" [Đang vay âm {xien_cb[aid]:,.0f} cb · gỡ ×{x_mult_used:.2f}]"
                 if xien_cb[aid] < 0.0
@@ -610,9 +640,15 @@ def seed_historical_arena(
                 xh, x_pay_mult = _score_xien_ticket(t_str, y_any_t)
                 xg = tk_stake * xh * x_pay_mult
                 xp = xg - tk_stake
+                x_stake_tot += tk_stake
+                x_gross_tot += xg
                 x_pnl_tot += xp
+                x_all_picks.append(t_str)
                 if xh > 0:
                     x_hits_day += 1
+                    x_win_picks.append(f"{t_str} (×{int(x_pay_mult)})")
+                    if len(x_win_reasons) < 2 and tk_obj.get("reason"):
+                        x_win_reasons.append(str(tk_obj["reason"]))
                 if t >= n_total - 30:
                     alloc_rows.append(
                         (
@@ -635,6 +671,65 @@ def seed_historical_arena(
             xien_peak[aid] = max(xien_peak[aid], xien_cb[aid])
             xien_dd[aid] = max(xien_dd[aid], (xien_peak[aid] - xien_cb[aid]) / max(xien_peak[aid], initial_cb, 1e-9))
             xien_hits_hist[aid].append((x_hits_day, max(1, len(x_tickets))))
+
+            # Record 5-target outcomes for Bot #20 (v2All) & mark EVERY winning day across 365d in win_day_journal!
+            lo_reason_s = " | ".join(lo_win_reasons) if lo_win_reasons else (
+                str(dec["allocations"][0].get("reasoning", "")) if dec["allocations"] else AGENT_CATALOG[idx_a].category
+            )
+            de2_reason_s = str(
+                dec.get("de2_reason")
+                or f"Bạch thủ Đề 2 số ({dec['de2_pick']}) theo {AGENT_CATALOG[idx_a].category}."
+            )
+            de3_reason_s = str(
+                dec.get("de3_reason")
+                or f"3 càng Đề ({dec['de3_pick']}) ghép lồng trăm + Đề {dec['de2_pick']} theo {AGENT_CATALOG[idx_a].category}."
+            )
+            dan_win_picks = [f"{d_ns} (Đề)" for d_ns in dan_nums if int(y_de2_t[int(d_ns)] > 0.5) > 0]
+            x_reason_s = " | ".join(x_win_reasons) if x_win_reasons else (
+                str(x_tickets[0].get("reason", "Xiên 2/3")) if x_tickets else "Xiên 2/3"
+            )
+
+            target_day_records = (
+                ("lo2_nhay", day_stake_lo, day_gross_lo, day_pnl, lo_win_picks, lo_all_picks, lo_reason_s),
+                ("de2", de2_stake, de2_gross, de2_pnl, [f"{dec['de2_pick']} (1 ăn 95)"] if de2_hit > 0 else [], [dec["de2_pick"]], de2_reason_s),
+                ("de3", de3_stake, de3_gross, de3_pnl, [f"{dec['de3_pick']} (1 ăn 900)"] if de3_hit > 0 else [], [dec["de3_pick"]], de3_reason_s),
+                ("de_dan", total_dan_cb, dan_gross_tot, dan_pnl, dan_win_picks, list(dan_nums), dan_label),
+                ("xien", x_stake_tot, x_gross_tot, x_pnl_tot, x_win_picks, x_all_picks, x_reason_s),
+            )
+            for tk_rec, st_c, gr_c, pn_c, wp_list, ap_list, r_sum in target_day_records:
+                roi_d = (pn_c / max(st_c, 1.0)) * 100.0
+                won_d = (pn_c > 0.0) and (len(wp_list) > 0)
+                peer_target_outcomes_day[tk_rec][aid] = {
+                    "stake_cb": round(st_c, 0),
+                    "pnl_cb": round(pn_c, 0),
+                    "won": won_d,
+                    "roi_pct": round(roi_d, 1),
+                    "winning_picks": wp_list,
+                    "reasoning": r_sum[:180],
+                }
+                if won_d:
+                    is_bw = 1 if _is_big_win_day(tk_rec, pn_c, st_c, True) else 0
+                    win_journal_rows.append(
+                        (
+                            d_str,
+                            aid,
+                            tk_rec,
+                            round(st_c, 0),
+                            round(gr_c, 0),
+                            round(pn_c, 0),
+                            round(roi_d, 1),
+                            is_bw,
+                            actual_gdb_t,
+                            json.dumps(wp_list, ensure_ascii=False),
+                            json.dumps(ap_list, ensure_ascii=False),
+                            r_sum[:260],
+                            ev_compact_json_t,
+                            int(win_gap_counter[(aid, tk_rec)]),
+                        )
+                    )
+                    win_gap_counter[(aid, tk_rec)] = 0
+                else:
+                    win_gap_counter[(aid, tk_rec)] += 1
 
             # Save daily de2, de3, de_dan & xien snapshots for last 30 days + weekly earlier
             if t >= n_total - 30 or (t - start_idx) % 7 == 0:
@@ -766,7 +861,7 @@ def seed_historical_arena(
                     )
                 )
 
-        # Update referee & council AFTER observing day t outcome (incl. Bot #19 self-learning)
+        # Update referee & council AFTER observing day t outcome (incl. Bot #19 v1 & Bot #20 v2All)
         referee.update(expert_probs, y_any_t)
         council.update_after_draw(
             y_any_t,
@@ -777,6 +872,7 @@ def seed_historical_arena(
             martingale_pnl_cb=mart_pnl,
             decisions_day=decisions,
             active_event_codes=[e.event_code for e in events_t],
+            peer_target_outcomes=peer_target_outcomes_day,
         )
 
     # Bulk write to SQLite
@@ -823,6 +919,16 @@ def seed_historical_arena(
         ) VALUES (?, ?, ?, ?, ?)
         """,
         prob_rows,
+    )
+    conn.executemany(
+        """
+        INSERT OR REPLACE INTO win_day_journal (
+            draw_date, agent_id, target_kind, stake_cb, gross_return_cb, net_pnl_cb,
+            roi_day_pct, is_big_win, actual_gdb, winning_picks_json, all_picks_json,
+            reasoning_summary, active_events_json, days_gap_before_win
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        win_journal_rows,
     )
     for aid in agent_ids:
         conn.execute(
@@ -1060,7 +1166,8 @@ def commit_next_draw(
             if d2_nav < 0.0
             else (f" · tăng cược gỡ ×{d2_mult_used:.2f} (trượt {d2_st} kỳ)" if d2_mult_used > 1.05 else "")
         )
-        d2_reason = f"Bạch thủ Đề 2 số (2 số cuối G.ĐB, 00–99) theo {cat_map[aid]} — đặt {d2_stake:,.0f} cb (1k ăn 95k){d2_extra}."
+        d2_base_r = str(dec.get("de2_reason") or f"Bạch thủ Đề 2 số (2 số cuối G.ĐB, 00–99) theo {cat_map[aid]}")
+        d2_reason = f"{d2_base_r} — đặt {d2_stake:,.0f} cb (1k ăn 95k){d2_extra}."
         conn.execute(
             """
             INSERT INTO daily_allocations (
@@ -1079,7 +1186,8 @@ def commit_next_draw(
             if d3_nav < 0.0
             else (f" · tăng cược gỡ ×{d3_mult_used:.2f} (trượt {d3_st} kỳ)" if d3_mult_used > 1.05 else "")
         )
-        d3_reason = f"Bạch thủ 3 càng Đề (3 số cuối G.ĐB, 000–999) ghép lồng trăm + Đề {dec['de2_pick']} — đặt {d3_stake:,.0f} cb (1k ăn 900k){d3_extra}."
+        d3_base_r = str(dec.get("de3_reason") or f"Bạch thủ 3 càng Đề (3 số cuối G.ĐB, 000–999) ghép lồng trăm + Đề {dec['de2_pick']}")
+        d3_reason = f"{d3_base_r} — đặt {d3_stake:,.0f} cb (1k ăn 900k){d3_extra}."
         conn.execute(
             """
             INSERT INTO daily_allocations (
@@ -1251,42 +1359,69 @@ def settle_draw(root: Path, draw_date: str, db_path: Path | None = None) -> dict
 
     allocs = conn.execute("SELECT * FROM daily_allocations WHERE draw_date = ?", (draw_date,)).fetchall()
     pnl_by_target: dict[str, dict[str, float]] = {tk: {} for tk in ALL_TARGET_KINDS}
+    stake_by_target: dict[str, dict[str, float]] = {tk: {} for tk in ALL_TARGET_KINDS}
+    gross_by_target: dict[str, dict[str, float]] = {tk: {} for tk in ALL_TARGET_KINDS}
     hits_by_target: dict[str, dict[str, list[int]]] = {tk: {} for tk in ALL_TARGET_KINDS}
+    win_picks_by_target: dict[str, dict[str, list[str]]] = {tk: {} for tk in ALL_TARGET_KINDS}
+    all_picks_by_target: dict[str, dict[str, list[str]]] = {tk: {} for tk in ALL_TARGET_KINDS}
+    reasons_by_target: dict[str, dict[str, list[str]]] = {tk: {} for tk in ALL_TARGET_KINDS}
     peer_lo2_picks: dict[str, list[str]] = {}
 
     for al in allocs:
         tk = str(al["target_kind"])
         aid_row = str(al["agent_id"])
         ns = str(al["number_str"])
+        al_cb = float(al["alloc_cb"])
+        al_reason = str(al["reasoning"] or "")
+        win_tag = ""
         if tk == "lo2_nhay":
             num_i = int(ns)
             hc = int(round(float(y_cnt[num_i])))
-            gross = float(al["alloc_cb"]) * hc * mult_lo2
+            gross = al_cb * hc * mult_lo2
             peer_lo2_picks.setdefault(aid_row, []).append(ns.zfill(2)[-2:])
+            if hc > 0:
+                win_tag = f"{ns} (×{hc})"
         elif tk == "de2":
             num_i = int(ns)
             hc = int(y_de2[num_i] > 0.5)
-            gross = float(al["alloc_cb"]) * hc * mult_de2
+            gross = al_cb * hc * mult_de2
+            if hc > 0:
+                win_tag = f"{ns} (1 ăn 95)"
         elif tk == "de3":
             num_i = int(ns)
             hc = int(y_de3[num_i] > 0.5)
-            gross = float(al["alloc_cb"]) * hc * mult_de3
+            gross = al_cb * hc * mult_de3
+            if hc > 0:
+                win_tag = f"{ns} (1 ăn 900)"
         elif tk == "de_dan":
             num_i = int(ns)
             hc = int(y_de2[num_i] > 0.5)
-            gross = float(al["alloc_cb"]) * hc * mult_de_dan
+            gross = al_cb * hc * mult_de_dan
+            if hc > 0:
+                win_tag = f"{ns} (Đề)"
         elif tk == "xien":
             hc, x_pay_mult = _score_xien_ticket(ns, y_any)
-            gross = float(al["alloc_cb"]) * hc * x_pay_mult
+            gross = al_cb * hc * x_pay_mult
+            if hc > 0:
+                win_tag = f"{ns} (×{int(x_pay_mult)})"
         else:
             continue
-        net = gross - float(al["alloc_cb"])
+        net = gross - al_cb
         conn.execute(
             "UPDATE daily_allocations SET hit_count = ?, gross_return_cb = ?, net_pnl_cb = ? WHERE id = ?",
             (hc, round(gross, 0), round(net, 0), al["id"]),
         )
         pnl_by_target[tk][aid_row] = pnl_by_target[tk].get(aid_row, 0.0) + net
+        stake_by_target[tk][aid_row] = stake_by_target[tk].get(aid_row, 0.0) + al_cb
+        gross_by_target[tk][aid_row] = gross_by_target[tk].get(aid_row, 0.0) + gross
         hits_by_target[tk].setdefault(aid_row, []).append(1 if hc > 0 else 0)
+        all_picks_by_target[tk].setdefault(aid_row, []).append(ns)
+        if win_tag:
+            win_picks_by_target[tk].setdefault(aid_row, []).append(win_tag)
+            if al_reason and len(reasons_by_target[tk].get(aid_row, [])) < 2:
+                reasons_by_target[tk].setdefault(aid_row, []).append(al_reason)
+        elif al_reason and not reasons_by_target[tk].get(aid_row):
+            reasons_by_target[tk].setdefault(aid_row, []).append(al_reason)
 
     # --- EXACT Trọng tài v3 update from `daily_bot_probs` ---
     agent_ids = [am.agent_id for am in AGENT_CATALOG]
@@ -1497,9 +1632,80 @@ def settle_draw(root: Path, draw_date: str, db_path: Path | None = None) -> dict
                 ),
             )
 
-    # Advance persistent `bot_runtime_state` (YouTube frames, Martingale streak, Bot #19 self-learning memory)
+    # Record winning days into `win_day_journal` & build 5-target peer outcomes for Bot #20 (v2All)
     evs_day = fetch_daily_events(conn, draw_date)
     active_ev_day = [str(e["event_code"]) for e in evs_day]
+    ev_compact_day = [
+        {"code": str(e["event_code"]), "title": str(e["title"]), "detail": str(e.get("detail", ""))[:140]}
+        for e in evs_day
+    ]
+    ev_compact_json_day = json.dumps(ev_compact_day, ensure_ascii=False)
+    conn.execute("DELETE FROM win_day_journal WHERE draw_date = ?", (draw_date,))
+    peer_target_outcomes_live: dict[str, dict[str, dict[str, Any]]] = {tk: {} for tk in ALL_TARGET_KINDS}
+
+    for tk in ALL_TARGET_KINDS:
+        for aid in agent_ids:
+            st_c = stake_by_target[tk].get(aid, 0.0)
+            gr_c = gross_by_target[tk].get(aid, 0.0)
+            pn_c = pnl_by_target[tk].get(aid, 0.0)
+            wp_list = win_picks_by_target[tk].get(aid, [])
+            ap_list = all_picks_by_target[tk].get(aid, [])
+            r_sum = " | ".join(reasons_by_target[tk].get(aid, []))[:260]
+            roi_d = (pn_c / max(st_c, 1.0)) * 100.0
+            won_d = (pn_c > 0.0) and (len(wp_list) > 0)
+            peer_target_outcomes_live[tk][aid] = {
+                "stake_cb": round(st_c, 0),
+                "pnl_cb": round(pn_c, 0),
+                "won": won_d,
+                "roi_pct": round(roi_d, 1),
+                "winning_picks": wp_list,
+                "reasoning": r_sum[:180],
+            }
+            if won_d:
+                prev_w = conn.execute(
+                    "SELECT MAX(draw_date) AS prev_d FROM win_day_journal WHERE agent_id = ? AND target_kind = ? AND draw_date < ?",
+                    (aid, tk, draw_date),
+                ).fetchone()
+                if prev_w and prev_w["prev_d"]:
+                    gap_row = conn.execute(
+                        "SELECT COUNT(DISTINCT draw_date) AS c FROM daily_portfolio WHERE target_kind = 'lo2_nhay' AND draw_date > ? AND draw_date < ?",
+                        (str(prev_w["prev_d"]), draw_date),
+                    ).fetchone()
+                    gap_before = int(gap_row["c"]) if gap_row else 0
+                else:
+                    gap_row = conn.execute(
+                        "SELECT COUNT(DISTINCT draw_date) AS c FROM daily_portfolio WHERE target_kind = 'lo2_nhay' AND draw_date < ?",
+                        (draw_date,),
+                    ).fetchone()
+                    gap_before = int(gap_row["c"]) if gap_row else 0
+                is_bw = 1 if _is_big_win_day(tk, pn_c, st_c, True) else 0
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO win_day_journal (
+                        draw_date, agent_id, target_kind, stake_cb, gross_return_cb, net_pnl_cb,
+                        roi_day_pct, is_big_win, actual_gdb, winning_picks_json, all_picks_json,
+                        reasoning_summary, active_events_json, days_gap_before_win
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        draw_date,
+                        aid,
+                        tk,
+                        round(st_c, 0),
+                        round(gr_c, 0),
+                        round(pn_c, 0),
+                        round(roi_d, 1),
+                        is_bw,
+                        gdb_str,
+                        json.dumps(wp_list, ensure_ascii=False),
+                        json.dumps(ap_list, ensure_ascii=False),
+                        r_sum,
+                        ev_compact_json_day,
+                        gap_before,
+                    ),
+                )
+
+    # Advance persistent `bot_runtime_state` (YouTube frames, Martingale, Bot #19 v1 & Bot #20 v2All)
     cur_runtime = load_bot_runtime_states(conn)
     next_runtime = advance_runtime_state_on_settle(
         db_states=cur_runtime,
@@ -1508,6 +1714,7 @@ def settle_draw(root: Path, draw_date: str, db_path: Path | None = None) -> dict
         peer_picks_by_agent=peer_lo2_picks,
         active_event_codes=active_ev_day,
         martingale_pnl_cb=pnl_by_target["lo2_nhay"].get("bot_martingale"),
+        peer_target_outcomes=peer_target_outcomes_live,
     )
     save_bot_runtime_states(conn, draw_date, next_runtime)
 

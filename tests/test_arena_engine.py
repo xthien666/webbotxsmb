@@ -7,7 +7,7 @@ import numpy as np
 
 from src.arena.agents import AGENT_CATALOG
 from src.arena.automation import run_auto_commit
-from src.arena.db import connect_db, fetch_leaderboard, fetch_pipeline_runs, load_bot_runtime_states
+from src.arena.db import connect_db, fetch_leaderboard, fetch_pipeline_runs, fetch_win_day_journal, fetch_win_drought_map, load_bot_runtime_states
 from src.arena.engine import ALL_TARGET_KINDS, commit_next_draw, seed_historical_arena, settle_draw
 
 
@@ -15,7 +15,7 @@ def test_seed_historical_arena_5_wallets_and_commit_next(tmp_path: Path, monkeyp
     monkeypatch.setenv("GEMINI_API_KEY", "")
     root = Path(__file__).resolve().parents[1]
     n_bots = len(AGENT_CATALOG)
-    assert n_bots == 19
+    assert n_bots == 20
     db_file = tmp_path / "test_arena.db"
     res = seed_historical_arena(root, n_days=45, initial_cb=10_000_000.0, db_path=db_file, use_llm_commentary=False)
     assert res["replayed_days"] == 45
@@ -64,14 +64,22 @@ def test_seed_historical_arena_5_wallets_and_commit_next(tmp_path: Path, monkeyp
         if r["hit_count"] is not None:
             assert r["gross_return_cb"] == round(r["alloc_cb"] * x_mult * r["hit_count"], 0)
 
-    # Verify persistent bot_runtime_state & daily_bot_probs populated after seed
+    # Verify persistent bot_runtime_state (incl. Bot #19 v1 & Bot #20 v2All), daily_bot_probs & win_day_journal
     rt = load_bot_runtime_states(conn)
     assert "bot_yt_hoangminhbac" in rt
     assert "bot_meta_adaptive" in rt
+    assert "bot_meta_v2all" in rt
     assert rt["bot_meta_adaptive"]["days_observed"] == 45
+    assert rt["bot_meta_v2all"]["days_observed"] == 45
     assert len(rt["bot_meta_adaptive"]["recent_lessons"]) >= 1
+    assert len(rt["bot_meta_v2all"]["recent_lessons"]) >= 1
     n_probs = conn.execute("SELECT COUNT(*) AS c FROM daily_bot_probs WHERE logloss IS NOT NULL").fetchone()["c"]
     assert n_probs == 45 * n_bots
+    wins_lo = fetch_win_day_journal(conn, target_kind="lo2_nhay", limit=20)
+    assert len(wins_lo) >= 5
+    drought = fetch_win_drought_map(conn, target_kind="de_dan")
+    assert len(drought) == n_bots
+    assert all("days_since_last_win" in v and "total_win_days" in v for v in drought.values())
     conn.close()
 
     # Commit next draw strictly without network external fetch

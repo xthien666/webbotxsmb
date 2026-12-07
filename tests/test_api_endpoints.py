@@ -14,7 +14,7 @@ def test_all_arena_api_endpoints(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("GEMINI_API_KEY", "")
     root = Path(__file__).resolve().parents[1]
     n_bots = len(AGENT_CATALOG)
-    assert n_bots == 19
+    assert n_bots == 20
     db_file = tmp_path / "api_arena.db"
     seed_historical_arena(root, n_days=30, db_path=db_file, use_llm_commentary=False)
     c_res = commit_next_draw(root, fetch_external=False, db_path=db_file)
@@ -136,6 +136,24 @@ def test_all_arena_api_endpoints(tmp_path: Path, monkeypatch) -> None:
     assert meta_rt.get("days_observed", 0) >= 30
     assert len(meta_rt.get("recent_lessons", [])) >= 1
     assert len(meta_rt.get("top_learned_peers", [])) >= 3
+
+    # Verify Bot #20 (v2All) 5-target profit & event learning + win_tracker + /api/v1/arena/win-days
+    r_v2_bot = client.get("/api/v1/arena/bot/bot_meta_v2all?target=xien&history_days=10")
+    assert r_v2_bot.status_code == 200
+    v2_json = r_v2_bot.json()
+    v2_rt = v2_json["profile"]["runtime_state"]
+    assert v2_rt.get("mode") == "v2all"
+    assert v2_rt.get("days_observed", 0) >= 30
+    assert set(v2_rt.get("target_top_peers", {}).keys()) == set(ALL_TARGET_KINDS)
+    assert "days_since_last_win" in v2_json["win_tracker"]
+    assert isinstance(v2_json["win_days_archive"], list)
+
+    r_wd = client.get("/api/v1/arena/win-days?target=lo2_nhay&limit=20")
+    assert r_wd.status_code == 200
+    wdj = r_wd.json()
+    assert len(wdj["summary_by_bot"]) == n_bots
+    assert len(wdj["win_days"]) >= 1
+    assert isinstance(wdj["event_win_breakdown"], list)
 
     # Zero-Touch Pipeline status endpoint
     r_pipe = client.get("/api/v1/arena/pipeline-status")

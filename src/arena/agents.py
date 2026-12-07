@@ -208,6 +208,15 @@ AGENT_CATALOG: list[AgentMeta] = [
         description="Tự rút kinh nghiệm sau mỗi kỳ xổ (chỉ dùng dữ liệu <= t-1): cập nhật điểm EWMA của 18 Bot theo bối cảnh sự kiện để tổng hợp Top 5 Lô, Đề, 3 càng, Dàn Đề & Xiên.",
         weakness_note="Kể cả học thích nghi có kiểm soát (shrinkage) vẫn bị Trọng tài v3 kiểm định p-value trước rủi ro hồi quy về trung bình.",
     ),
+    AgentMeta(
+        agent_id="bot_meta_v2all",
+        display_name="Bot Tự Học v2All (Ngày Thắng & Sự Kiện)",
+        category="Tự Học v2All · 5 Ví & Sự Kiện Thắng",
+        sizing_rule="Học riêng từng ví (Lô/Đề/3C/Dàn/Xiên) từ các ngày thắng lãi cao & sự kiện EVT_* của 19 Bot (shrinkage) · tự vay âm gỡ lỗ",
+        event_trigger_code="META_V2ALL",
+        description="Phiên bản tự học v2All (độc lập với Bot #19): ghi sổ tay mọi ngày thắng lãi lớn của 19 Bot trên đủ 5 loại cược (Lô, Đề, 3 càng, Dàn Đề, Xiên 2/3), học mối liên hệ giữa cách soi cầu & sự kiện EVT_* tại ngày thắng (chỉ dùng dữ liệu <= t-1).",
+        weakness_note="Học từ ngày thắng lãi lớn có rủi ro chạy theo phương sai (overfitting đuôi phải); mọi kết quả vẫn bị Trọng tài v3 kiểm định p-value chặt chẽ.",
+    ),
 ]
 
 
@@ -582,13 +591,82 @@ def _make_allocations(
     return allocs
 
 
+_META_TARGETS = ("lo2_nhay", "de2", "de3", "de_dan", "xien")
+_META_TARGET_DECAY = {
+    "lo2_nhay": 0.94,
+    "de_dan": 0.96,
+    "xien": 0.97,
+    "de2": 0.985,
+    "de3": 0.992,
+}
+_META_TARGET_PRIOR = {
+    "lo2_nhay": EXACT_LOTO27_PRIOR,
+    "de_dan": 0.125,
+    "xien": 0.085,
+    "de2": 0.01,
+    "de3": 0.001,
+}
+_META_TARGET_SHRINK_K = {
+    "lo2_nhay": 8.0,
+    "de_dan": 10.0,
+    "xien": 12.0,
+    "de2": 18.0,
+    "de3": 24.0,
+}
+_META_TARGET_LABELS_VI = {
+    "lo2_nhay": "Lô 2 số",
+    "de2": "Đề 2 số",
+    "de3": "3 càng",
+    "de_dan": "Dàn Đề",
+    "xien": "Xiên 2/3",
+}
+
+
 def _default_meta_memory() -> dict[str, Any]:
+    """Original v1 memory strictly for Bot #19 (`bot_meta_adaptive`)."""
     return {
         "peer_ewma": {},
         "regime_ewma": {},
         "recent_lessons": [],
         "days_observed": 0,
     }
+
+
+def _default_v2all_memory() -> dict[str, Any]:
+    """Independent v2All 5-target high-profit & win-event memory strictly for Bot #20 (`bot_meta_v2all`)."""
+    return {
+        "target_peer_ewma": {tk: {} for tk in _META_TARGETS},
+        "target_regime_ewma": {tk: {} for tk in _META_TARGETS},
+        "high_profit_playbooks": {tk: [] for tk in _META_TARGETS},
+        "recent_lessons": [],
+        "days_observed": 0,
+    }
+
+
+def _ensure_v2all_memory_schema(v2_mem: dict[str, Any]) -> dict[str, Any]:
+    t_peer = v2_mem.setdefault("target_peer_ewma", {})
+    t_reg = v2_mem.setdefault("target_regime_ewma", {})
+    t_pb = v2_mem.setdefault("high_profit_playbooks", {})
+    for tk in _META_TARGETS:
+        t_peer.setdefault(tk, {})
+        t_reg.setdefault(tk, {})
+        t_pb.setdefault(tk, [])
+    v2_mem.setdefault("recent_lessons", [])
+    v2_mem.setdefault("days_observed", 0)
+    return v2_mem
+
+
+def _is_big_win_day(target_kind: str, net_pnl_cb: float, stake_cb: float, hit_any: bool) -> bool:
+    if net_pnl_cb <= 0.0 or not hit_any:
+        return False
+    roi_pct = (net_pnl_cb / max(stake_cb, 1.0)) * 100.0
+    if target_kind in ("de2", "de3"):
+        return True
+    if target_kind == "xien":
+        return roi_pct >= 180.0 or net_pnl_cb >= 400_000.0
+    if target_kind == "de_dan":
+        return roi_pct >= 150.0 or net_pnl_cb >= 500_000.0
+    return roi_pct >= 90.0 or net_pnl_cb >= 600_000.0
 
 
 def _update_meta_memory_step(
@@ -600,21 +678,19 @@ def _update_meta_memory_step(
     decay: float = 0.94,
 ) -> dict[str, Any]:
     """
-    Strictly causal online bandit memory update AFTER observing day t outcome.
-    Updates exponentially decayed hit/trial counts per peer bot (overall + per active event code)
-    and records a concise Vietnamese lesson for transparency.
+    Original Bot #19 (`bot_meta_adaptive`) causal memory update (unchanged):
+    Updates exponentially decayed Lô 2 số hit/trial counts per peer bot (overall + per active event code).
     """
     peer_ewma: dict[str, dict[str, float]] = meta_mem.setdefault("peer_ewma", {})
     regime_ewma: dict[str, dict[str, dict[str, float]]] = meta_mem.setdefault("regime_ewma", {})
     day_scores: list[tuple[float, str, int, int]] = []
 
-    # Decay existing peer stats
     for pid, st in peer_ewma.items():
         st["hits"] = float(st.get("hits", 0.0)) * decay
         st["trials"] = float(st.get("trials", 0.0)) * decay
 
     for pid, num_list in peer_picks_by_agent.items():
-        if pid == "bot_meta_adaptive" or not num_list:
+        if pid in ("bot_meta_adaptive", "bot_meta_v2all") or not num_list:
             continue
         hits = sum(1 for ns in num_list if y_loto_any_day[int(ns)] > 0.5)
         trials = len(num_list)
@@ -646,6 +722,100 @@ def _update_meta_memory_step(
     return meta_mem
 
 
+def _update_v2all_memory_step(
+    v2_mem: dict[str, Any],
+    draw_date: str,
+    active_event_codes: list[str],
+    peer_target_outcomes: dict[str, dict[str, dict[str, Any]]] | None,
+) -> dict[str, Any]:
+    """
+    Strictly causal v2All self-learning update for Bot #20 (`bot_meta_v2all`) AFTER observing day t outcome.
+    Learns independently across ALL 5 targets (lo2_nhay, de2, de3, de_dan, xien) from the 19 other bots:
+      - High-profit winning days (`profit_score`, `wins`, `big_wins`, `total_win_pnl_cb`)
+      - Event-conditioned winning regimes (`target_regime_ewma[tk][evt_code][peer_id]`)
+      - Structured `high_profit_playbooks[tk]` recording WHAT won, WHY the peer bot bet that way, and WHICH EVT_* triggered.
+    """
+    _ensure_v2all_memory_schema(v2_mem)
+    target_peer_ewma: dict[str, dict[str, dict[str, float]]] = v2_mem["target_peer_ewma"]
+    target_regime_ewma: dict[str, dict[str, dict[str, dict[str, float]]]] = v2_mem["target_regime_ewma"]
+    playbooks: dict[str, list[dict[str, Any]]] = v2_mem["high_profit_playbooks"]
+    name_map = {a.agent_id: a.display_name for a in AGENT_CATALOG}
+
+    big_win_notes: list[str] = []
+    if peer_target_outcomes:
+        for tk in _META_TARGETS:
+            tk_decay = _META_TARGET_DECAY[tk]
+            tk_peers = target_peer_ewma[tk]
+            tk_reg = target_regime_ewma[tk]
+            for pid, pst in tk_peers.items():
+                pst["wins"] = float(pst.get("wins", 0.0)) * tk_decay
+                pst["days"] = float(pst.get("days", 0.0)) * tk_decay
+                pst["profit_score"] = float(pst.get("profit_score", 0.0)) * tk_decay
+
+            outcomes_tk = peer_target_outcomes.get(tk) or {}
+            best_tk_win: tuple[float, str, dict[str, Any]] | None = None
+            for pid, oc in outcomes_tk.items():
+                if pid == "bot_meta_v2all":
+                    continue
+                stake = max(float(oc.get("stake_cb", 1_000.0)), 1_000.0)
+                pnl = float(oc.get("pnl_cb", 0.0))
+                won = bool(oc.get("won", pnl > 0.0))
+                roi_ratio = float(np.clip(pnl / stake, -1.0, 12.0))
+                prof_signal = roi_ratio * (1.25 if (won and pnl > 0.0) else 0.5)
+
+                pst = tk_peers.setdefault(
+                    pid,
+                    {"wins": 0.0, "days": 0.0, "profit_score": 0.0, "big_wins": 0.0, "total_win_pnl_cb": 0.0},
+                )
+                pst["wins"] = float(pst.get("wins", 0.0)) + (1.0 if won else 0.0)
+                pst["days"] = float(pst.get("days", 0.0)) + 1.0
+                pst["profit_score"] = float(pst.get("profit_score", 0.0)) + prof_signal
+                is_bw = _is_big_win_day(tk, pnl, stake, won)
+                if won and pnl > 0.0:
+                    pst["total_win_pnl_cb"] = float(pst.get("total_win_pnl_cb", 0.0)) + pnl
+                if is_bw:
+                    pst["big_wins"] = float(pst.get("big_wins", 0.0)) + 1.0
+                    if best_tk_win is None or pnl > best_tk_win[0]:
+                        best_tk_win = (pnl, pid, oc)
+
+                for ev_code in active_event_codes[:5]:
+                    eb = tk_reg.setdefault(ev_code, {})
+                    est = eb.setdefault(pid, {"wins": 0.0, "days": 0.0, "profit_score": 0.0})
+                    est["wins"] = float(est.get("wins", 0.0)) * max(0.95, tk_decay) + (1.0 if won else 0.0)
+                    est["days"] = float(est.get("days", 0.0)) * max(0.95, tk_decay) + 1.0
+                    est["profit_score"] = float(est.get("profit_score", 0.0)) * max(0.95, tk_decay) + prof_signal
+
+            if best_tk_win is not None:
+                bw_pnl, bw_pid, bw_oc = best_tk_win
+                pb_list = playbooks[tk]
+                pb_entry = {
+                    "draw_date": draw_date,
+                    "agent_id": bw_pid,
+                    "display_name": name_map.get(bw_pid, bw_pid),
+                    "pnl_cb": round(bw_pnl, 0),
+                    "roi_day_pct": round(float(bw_oc.get("roi_pct", 0.0)), 1),
+                    "winning_picks": list(bw_oc.get("winning_picks") or [])[:6],
+                    "events": list(active_event_codes[:4]),
+                    "method_note": str(bw_oc.get("reasoning") or "")[:160],
+                }
+                pb_list.insert(0, pb_entry)
+                del pb_list[10:]
+                big_win_notes.append(
+                    f"{_META_TARGET_LABELS_VI[tk]}: {name_map.get(bw_pid, bw_pid)} (+{bw_pnl:,.0f} cb · trúng {', '.join(pb_entry['winning_picks'][:3])})"
+                )
+
+    v2_mem["days_observed"] = int(v2_mem.get("days_observed", 0)) + 1
+    ev_str = ", ".join(active_event_codes[:3]) if active_event_codes else "ngày thường"
+    if big_win_notes:
+        lesson_txt = f"Kỳ {draw_date} ({ev_str}): Ghi nhận ngày thắng lãi lớn [{'; '.join(big_win_notes[:3])}] → tăng trọng số nhóm bot & phương pháp tương ứng khi gặp sự kiện này."
+    else:
+        lesson_txt = f"Kỳ {draw_date} ({ev_str}): Không có ngày nổ lãi đột biến ở 5 ví → duy trì phân bổ shrinkage an toàn theo 19 Bot."
+    lessons: list[dict[str, Any]] = v2_mem.setdefault("recent_lessons", [])
+    lessons.insert(0, {"draw_date": draw_date, "events": list(active_event_codes[:3]), "lesson": lesson_txt})
+    del lessons[12:]
+    return v2_mem
+
+
 def advance_runtime_state_on_settle(
     db_states: dict[str, dict[str, Any]],
     draw_date: str,
@@ -653,11 +823,12 @@ def advance_runtime_state_on_settle(
     peer_picks_by_agent: dict[str, list[str]],
     active_event_codes: list[str],
     martingale_pnl_cb: float | None = None,
+    peer_target_outcomes: dict[str, dict[str, dict[str, Any]]] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """
     Pure state-transition helper used by live `settle_draw()` so multi-day YouTube frames,
-    Martingale streak, and Meta-Bot #19 self-learning memory advance faithfully in SQLite
-    without ever guessing from recent draws.
+    Martingale streak, Bot #19 (v1), and Bot #20 (v2All 5-target profit/event learner)
+    advance faithfully in SQLite without ever guessing from recent draws.
     """
     updated: dict[str, dict[str, Any]] = {k: dict(v) for k, v in db_states.items()}
 
@@ -701,10 +872,15 @@ def advance_runtime_state_on_settle(
     m_st["martingale_streak"] = cur_ms
     updated["bot_martingale"] = m_st
 
-    # 3. Update Bot #19 (Meta-Adaptive Bandit) self-learning memory
+    # 3. Update Bot #19 (`bot_meta_adaptive` v1 — original behavior preserved)
     meta_st = dict(updated.get("bot_meta_adaptive") or _default_meta_memory())
     _update_meta_memory_step(meta_st, draw_date, y_loto_any_day, peer_picks_by_agent, active_event_codes)
     updated["bot_meta_adaptive"] = meta_st
+
+    # 4. Update Bot #20 (`bot_meta_v2all` — 5-target high-profit & win-event learner)
+    v2_st = _ensure_v2all_memory_schema(dict(updated.get("bot_meta_v2all") or _default_v2all_memory()))
+    _update_v2all_memory_step(v2_st, draw_date, active_event_codes, peer_target_outcomes)
+    updated["bot_meta_v2all"] = v2_st
     return updated
 
 
@@ -728,10 +904,12 @@ class ArenaBotCouncil:
         self.yt_frames: dict[str, dict[str, Any]] = {}
         self.yt_frame_history: dict[str, list[dict[str, Any]]] = {}
         self.meta_memory: dict[str, Any] = _default_meta_memory()
+        self.meta_v2all_memory: dict[str, Any] = _default_v2all_memory()
         self._runtime_loaded_from_db: bool = False
 
     def export_runtime_state(self) -> dict[str, dict[str, Any]]:
         """Serialize persistent runtime state for SQLite `bot_runtime_state` table."""
+        _ensure_v2all_memory_schema(self.meta_v2all_memory)
         out: dict[str, dict[str, Any]] = {
             "bot_martingale": {"martingale_streak": int(self.martingale_streak)},
             "bot_meta_adaptive": {
@@ -739,6 +917,16 @@ class ArenaBotCouncil:
                 "regime_ewma": self.meta_memory.get("regime_ewma", {}),
                 "recent_lessons": self.meta_memory.get("recent_lessons", [])[:10],
                 "days_observed": int(self.meta_memory.get("days_observed", 0)),
+            },
+            "bot_meta_v2all": {
+                "target_peer_ewma": self.meta_v2all_memory.get("target_peer_ewma", {}),
+                "target_regime_ewma": self.meta_v2all_memory.get("target_regime_ewma", {}),
+                "high_profit_playbooks": {
+                    tk: list((self.meta_v2all_memory.get("high_profit_playbooks") or {}).get(tk, []))[:10]
+                    for tk in _META_TARGETS
+                },
+                "recent_lessons": self.meta_v2all_memory.get("recent_lessons", [])[:12],
+                "days_observed": int(self.meta_v2all_memory.get("days_observed", 0)),
             },
         }
         for aid, ch_key in _YT_FRAME_AGENT_TO_KEY.items():
@@ -751,7 +939,7 @@ class ArenaBotCouncil:
         return out
 
     def load_runtime_state(self, db_states: dict[str, dict[str, Any]]) -> None:
-        """Restore exact multi-day YouTube frames, Martingale streak, and Meta-Bot memory from SQLite."""
+        """Restore exact multi-day YouTube frames, Martingale streak, Bot #19 (v1), and Bot #20 (v2All) memory from SQLite."""
         if not db_states:
             return
         self._runtime_loaded_from_db = True
@@ -780,6 +968,17 @@ class ArenaBotCouncil:
                 "recent_lessons": list(meta_st.get("recent_lessons") or [])[:10],
                 "days_observed": int(meta_st.get("days_observed", 0)),
             }
+        v2_st = db_states.get("bot_meta_v2all")
+        if isinstance(v2_st, dict) and "target_peer_ewma" in v2_st:
+            self.meta_v2all_memory = _ensure_v2all_memory_schema(
+                {
+                    "target_peer_ewma": dict(v2_st.get("target_peer_ewma") or {}),
+                    "target_regime_ewma": dict(v2_st.get("target_regime_ewma") or {}),
+                    "high_profit_playbooks": dict(v2_st.get("high_profit_playbooks") or {}),
+                    "recent_lessons": list(v2_st.get("recent_lessons") or [])[:12],
+                    "days_observed": int(v2_st.get("days_observed", 0)),
+                }
+            )
 
     def _get_or_init_frame(self, ch_key: str, candidate_num: int, max_days: int, draw_date: str = "") -> tuple[int, int]:
         """Return (frame_number, frame_day in 1..max_days) without mutating past outcomes."""
@@ -811,6 +1010,8 @@ class ArenaBotCouncil:
             self.yt_frames = {}
             self.yt_frame_history = {}
             self.meta_memory = _default_meta_memory()
+            self.meta_v2all_memory = _default_v2all_memory()
+            self.meta_v2all_memory = _default_v2all_memory()
 
     def update_after_draw(
         self,
@@ -822,6 +1023,7 @@ class ArenaBotCouncil:
         martingale_pnl_cb: float | None = None,
         decisions_day: dict[str, dict[str, Any]] | None = None,
         active_event_codes: list[str] | None = None,
+        peer_target_outcomes: dict[str, dict[str, dict[str, Any]]] | None = None,
     ) -> None:
         draw_date = str(meta_row.get("draw_date", ""))
         self.e4_trans.update_day(y_loto_any_day, meta_row, day_idx)
@@ -856,12 +1058,12 @@ class ArenaBotCouncil:
             else:
                 st["day"] = f_day + 1
 
-        # Update Bot #19 (Meta-Adaptive) strictly causally AFTER observing day t outcome
+        # Update Bot #19 (Meta-Adaptive v1 — unchanged) & Bot #20 (v2All — 5-target profit & win-event memory)
         if decisions_day:
             peer_picks = {
                 aid: [str(al["number_str"]).zfill(2)[-2:] for al in dec.get("allocations", [])]
                 for aid, dec in decisions_day.items()
-                if aid != "bot_meta_adaptive"
+                if aid not in ("bot_meta_adaptive", "bot_meta_v2all")
             }
             _update_meta_memory_step(
                 self.meta_memory,
@@ -869,6 +1071,13 @@ class ArenaBotCouncil:
                 y_loto_any_day=y_loto_any_day,
                 peer_picks_by_agent=peer_picks,
                 active_event_codes=list(active_event_codes or []),
+            )
+        if peer_target_outcomes:
+            _update_v2all_memory_step(
+                self.meta_v2all_memory,
+                draw_date=draw_date,
+                active_event_codes=list(active_event_codes or []),
+                peer_target_outcomes=peer_target_outcomes,
             )
 
     def decide_all_bots(
@@ -1840,11 +2049,11 @@ class ArenaBotCouncil:
                     }
 
         # ===================================================================
-        # 19. bot_meta_adaptive (Controlled Self-Learning Online Bandit Council)
+        # 19. bot_meta_adaptive (Controlled Self-Learning Online Bandit Council v1 — UNCHANGED)
         # Learns strictly from past settled draws (<= t-1) via shrinkage-guarded
-        # EWMA over all 18 peer bots & active event regimes, audited by Trọng tài v3!
+        # EWMA over the 18 base bots & active event regimes, audited by Trọng tài v3!
         # ===================================================================
-        peer_ids = [am.agent_id for am in AGENT_CATALOG if am.agent_id != "bot_meta_adaptive"]
+        peer_ids = [am.agent_id for am in AGENT_CATALOG if am.agent_id not in ("bot_meta_adaptive", "bot_meta_v2all")]
         name_map = {am.agent_id: am.display_name for am in AGENT_CATALOG}
         peer_ewma = self.meta_memory.get("peer_ewma") or {}
         regime_ewma = self.meta_memory.get("regime_ewma") or {}
@@ -1934,9 +2143,11 @@ class ArenaBotCouncil:
             "learned_peer_weights": {p: round(peer_weights[p], 4) for p in top_mentors[:5]},
         }
 
-        # Attach Dàn Đề (8–20 số) & Xiên 2 / Xiên 3 tickets to ALL 19 Bots
+        # Attach Dàn Đề (8–20 số) & Xiên 2 / Xiên 3 tickets to the first 19 Bots
         for am in AGENT_CATALOG:
             aid = am.agent_id
+            if aid == "bot_meta_v2all":
+                continue
             dec_b = out.get(aid)
             if not dec_b:
                 continue
@@ -1944,6 +2155,221 @@ class ArenaBotCouncil:
             dec_b["de_dan_picks"] = dan_nums
             dec_b["de_dan_label"] = dan_label
             dec_b["xien_picks"] = xien_tickets
+
+        # ===================================================================
+        # 20. bot_meta_v2all (Self-Learning v2All — 5 Wallets × High-Profit Win-Days & Events)
+        # Strictly causal (<= t-1): learns SEPARATELY for each of the 5 targets from the 19
+        # other bots' high-profit winning days, reasoning methods & triggering EVT_* events!
+        # ===================================================================
+        _ensure_v2all_memory_schema(self.meta_v2all_memory)
+        v2_peer_ids = [am.agent_id for am in AGENT_CATALOG if am.agent_id != "bot_meta_v2all"]
+        v2_days_obs = int(self.meta_v2all_memory.get("days_observed", 0))
+        v2_t_peer = self.meta_v2all_memory["target_peer_ewma"]
+        v2_t_reg = self.meta_v2all_memory["target_regime_ewma"]
+        v2_playbooks = self.meta_v2all_memory["high_profit_playbooks"]
+        active_ev_set = set(active_ev_codes)
+
+        def _v2all_target_weights(tk: str) -> tuple[dict[str, float], list[str], list[dict[str, Any]]]:
+            prior = _META_TARGET_PRIOR[tk]
+            k_sh = _META_TARGET_SHRINK_K[tk]
+            tp_map = v2_t_peer.get(tk) or {}
+            tr_map = v2_t_reg.get(tk) or {}
+            pb_list = v2_playbooks.get(tk) or []
+
+            # Match causal high-profit playbooks whose triggering events overlap today's active EVT_*
+            matched_pbs: list[dict[str, Any]] = []
+            pb_boost: dict[str, float] = {}
+            for pb in pb_list:
+                pb_evs = set(pb.get("events") or [])
+                ov_ev = active_ev_set.intersection(pb_evs)
+                if ov_ev or (not active_ev_set and not pb_evs):
+                    matched_pbs.append(pb)
+                    aid_pb = str(pb.get("agent_id", ""))
+                    if aid_pb in v2_peer_ids:
+                        pb_boost[aid_pb] = min(0.10, pb_boost.get(aid_pb, 0.0) + (0.045 if ov_ev else 0.02))
+
+            raw_sc: dict[str, float] = {}
+            for pid in v2_peer_ids:
+                st_p = tp_map.get(pid) or {}
+                w_ov = float(st_p.get("wins", 0.0))
+                d_ov = float(st_p.get("days", 0.0))
+                ps_ov = float(st_p.get("profit_score", 0.0))
+                win_rate_ov = (w_ov + k_sh * prior) / (d_ov + k_sh)
+                prof_bonus_ov = 0.25 * float(np.tanh(ps_ov / max(d_ov + 6.0, 6.0)))
+                ov_val = win_rate_ov + prof_bonus_ov
+
+                reg_vals: list[float] = []
+                for evc in active_ev_codes[:4]:
+                    est = (tr_map.get(evc) or {}).get(pid)
+                    if est and float(est.get("days", 0.0)) > 0.5:
+                        d_e = float(est["days"])
+                        wr_e = (float(est["wins"]) + 0.6 * k_sh * prior) / (d_e + 0.6 * k_sh)
+                        pb_e = 0.25 * float(np.tanh(float(est.get("profit_score", 0.0)) / max(d_e + 4.0, 4.0)))
+                        reg_vals.append(wr_e + pb_e)
+                reg_val = float(np.mean(reg_vals)) if reg_vals else ov_val
+                raw_sc[pid] = 0.50 * ov_val + 0.50 * reg_val + pb_boost.get(pid, 0.0)
+
+            vals = np.array([raw_sc[pid] for pid in v2_peer_ids], dtype=np.float64)
+            logits_v2 = 10.0 * (vals - float(np.max(vals)))
+            sw = np.exp(logits_v2)
+            sw /= float(np.sum(sw))
+            sw = 0.80 * sw + 0.20 * (1.0 / len(v2_peer_ids))
+            w_map = {pid: float(w) for pid, w in zip(v2_peer_ids, sw)}
+            top_p = sorted(v2_peer_ids, key=lambda p: w_map[p], reverse=True)
+            return w_map, top_p, matched_pbs
+
+        w_v2_lo, top_v2_lo, pb_v2_lo = _v2all_target_weights("lo2_nhay")
+        w_v2_de2, top_v2_de2, pb_v2_de2 = _v2all_target_weights("de2")
+        w_v2_de3, top_v2_de3, pb_v2_de3 = _v2all_target_weights("de3")
+        w_v2_dan, top_v2_dan, pb_v2_dan = _v2all_target_weights("de_dan")
+        w_v2_xien, top_v2_xien, pb_v2_xien = _v2all_target_weights("xien")
+
+        # 20a. Lô 2 số (weighted by Lô high-profit + event-match peers)
+        p_v2 = np.zeros(100, dtype=np.float64)
+        vote_v2 = np.zeros(100, dtype=np.float64)
+        sup_v2: dict[int, list[tuple[float, str]]] = {}
+        for pid in v2_peer_ids:
+            pdec = out.get(pid)
+            if not pdec:
+                continue
+            pw = w_v2_lo[pid]
+            p_v2 += pw * np.asarray(pdec["probs_loto27"], dtype=np.float64)
+            for al in pdec.get("allocations", []):
+                ki = int(al["number_str"])
+                vote_v2[ki] += pw * (1.0 + 0.30 * float(al["prob_est"]))
+                sup_v2.setdefault(ki, []).append((pw, name_map[pid]))
+        p_v2 = np.clip(p_v2, 0.02, 0.85)
+        v2_rank = 0.50 * (p_v2 - EXACT_LOTO27_PRIOR) + 0.50 * vote_v2
+        top5_v2 = np.argsort(v2_rank)[::-1][:5]
+        v2_surge = bool(active_ev_codes) and (len(pb_v2_lo) > 0 or v2_days_obs >= 10)
+        budget_v2, rec_v2, st_v2, suf_v2 = _sizing_context("bot_meta_v2all", 0.038 if v2_surge else 0.031)
+        lo_mentors = ", ".join(name_map[p] for p in top_v2_lo[:2])
+        pb_lo_hint = (
+            f" · khớp sổ tay lãi cao {pb_v2_lo[0]['draw_date']} ({pb_v2_lo[0]['display_name']} +{pb_v2_lo[0]['pnl_cb']:,.0f} cb)"
+            if pb_v2_lo
+            else ""
+        )
+        ev_label_v2 = ", ".join(active_ev_codes[:2]) if active_ev_codes else "ngày thường"
+        reasons_v2: dict[int, str] = {}
+        for k in top5_v2:
+            ki = int(k)
+            ss = sorted(sup_v2.get(ki, []), key=lambda x: x[0], reverse=True)
+            s_names = ", ".join(nm for _, nm in ss[:3]) or lo_mentors
+            reasons_v2[ki] = (
+                f"v2All ({v2_days_obs} kỳ · {ev_label_v2}): học ngày thắng lãi cao từ {s_names} "
+                f"(nhóm dẫn đầu Lô: {lo_mentors}{pb_lo_hint}).{suf_v2}"
+            )
+        w_v2_alloc = np.maximum(0.15, vote_v2[top5_v2] + 0.15)
+
+        # 20b. Đề 2 số (weighted independently by `de2` high-profit + event peers!)
+        de2_v2_votes: dict[str, float] = {}
+        for pid in v2_peer_ids:
+            pdec = out.get(pid)
+            if pdec:
+                d2p = str(pdec.get("de2_pick", "00")).zfill(2)[-2:]
+                de2_v2_votes[d2p] = de2_v2_votes.get(d2p, 0.0) + w_v2_de2[pid]
+        v2_de2 = max(de2_v2_votes.items(), key=lambda kv: kv[1])[0] if de2_v2_votes else f"{int(top5_v2[0]):02d}"
+
+        # 20c. 3 càng Đề (weighted independently by `de3` high-profit + event peers!)
+        de3_v2_votes: dict[str, float] = {}
+        for pid in v2_peer_ids:
+            pdec = out.get(pid)
+            if pdec:
+                d3p = str(pdec.get("de3_pick", "000")).zfill(3)[-3:]
+                de3_v2_votes[d3p] = de3_v2_votes.get(d3p, 0.0) + w_v2_de3[pid]
+        v2_de3_cands = [(k, v) for k, v in de3_v2_votes.items() if k.endswith(v2_de2)]
+        if v2_de3_cands:
+            v2_de3 = max(v2_de3_cands, key=lambda kv: kv[1])[0]
+        else:
+            # Take hundreds digit from top weighted de3 peer
+            best_de3_peer = out.get(top_v2_de3[0]) or {}
+            h_dig = str(best_de3_peer.get("de3_pick", top_de3_num)).zfill(3)[0]
+            v2_de3 = f"{h_dig}{v2_de2}"
+
+        # 20d. Dàn Đề 12 số (weighted independently by `de_dan` high-profit + event peers!)
+        dan_votes: dict[str, float] = {}
+        for pid in v2_peer_ids:
+            pdec = out.get(pid)
+            if not pdec:
+                continue
+            pw_d = w_v2_dan[pid]
+            for dn in pdec.get("de_dan_picks") or []:
+                dan_votes[dn] = dan_votes.get(dn, 0.0) + pw_d
+        v2_dan_nums = sorted([k for k, _ in sorted(dan_votes.items(), key=lambda kv: kv[1], reverse=True)[:12]])
+        if len(v2_dan_nums) < 8:
+            v2_dan_nums = sorted(set(v2_dan_nums) | {f"{x:02d}" for x in _expand_bo_de_ints(int(v2_de2))})
+        dan_mentors = ", ".join(name_map[p] for p in top_v2_dan[:2])
+        pb_dan_hint = f" · playbook {pb_v2_dan[0]['draw_date']} (+{pb_v2_dan[0]['pnl_cb']:,.0f} cb)" if pb_v2_dan else ""
+        v2_dan_label = f"Dàn Đề {len(v2_dan_nums)} số v2All (học ngày thắng lãi cao từ {dan_mentors}{pb_dan_hint} · {ev_label_v2})"
+
+        # 20e. Xiên 2 & Xiên 3 (weighted independently by `xien` high-profit + event peers!)
+        x2_votes: dict[str, float] = {}
+        x3_votes: dict[str, float] = {}
+        x_supporters: dict[str, list[tuple[float, str]]] = {}
+        for pid in v2_peer_ids:
+            pdec = out.get(pid)
+            if not pdec:
+                continue
+            pw_x = w_v2_xien[pid]
+            for tk_obj in pdec.get("xien_picks") or []:
+                t_str = str(tk_obj.get("ticket", ""))
+                if not t_str:
+                    continue
+                if tk_obj.get("kind") == "xien3" or len(t_str.split("-")) == 3:
+                    x3_votes[t_str] = x3_votes.get(t_str, 0.0) + pw_x
+                else:
+                    x2_votes[t_str] = x2_votes.get(t_str, 0.0) + pw_x
+                x_supporters.setdefault(t_str, []).append((pw_x, name_map[pid]))
+
+        xien_mentors = ", ".join(name_map[p] for p in top_v2_xien[:2])
+        pb_x_hint = f" · playbook {pb_v2_xien[0]['draw_date']} (+{pb_v2_xien[0]['pnl_cb']:,.0f} cb)" if pb_v2_xien else ""
+        v2_xien_tickets: list[dict[str, Any]] = []
+        for t_str, _ in sorted(x2_votes.items(), key=lambda kv: kv[1], reverse=True)[:3]:
+            sups = ", ".join(nm for _, nm in sorted(x_supporters.get(t_str, []), key=lambda x: x[0], reverse=True)[:2]) or xien_mentors
+            v2_xien_tickets.append(
+                {
+                    "ticket": t_str,
+                    "kind": "xien2",
+                    "weight": 0.28,
+                    "reason": f"Xiên 2 v2All (1 ăn 17): học từ nhóm Xiên lãi cao [{sups}]{pb_x_hint} ({ev_label_v2}).",
+                }
+            )
+        for t_str, _ in sorted(x3_votes.items(), key=lambda kv: kv[1], reverse=True)[:1]:
+            sups = ", ".join(nm for _, nm in sorted(x_supporters.get(t_str, []), key=lambda x: x[0], reverse=True)[:2]) or xien_mentors
+            v2_xien_tickets.append(
+                {
+                    "ticket": t_str,
+                    "kind": "xien3",
+                    "weight": 0.16,
+                    "reason": f"Xiên 3 v2All (1 ăn 65): tổng hợp theo ngày thắng lãi cao [{sups}]{pb_x_hint} ({ev_label_v2}).",
+                }
+            )
+        if not v2_xien_tickets:
+            _, _, v2_xien_tickets = build_bot_de_dan_and_xien(
+                "bot_meta_v2all",
+                {"allocations": _make_allocations(top5_v2, w_v2_alloc, budget_v2, p_v2, reasons_v2, v2_surge, "V2ALL"), "de2_pick": v2_de2},
+                prev_gdb_num,
+                wd_val,
+            )
+
+        de2_mentors = ", ".join(name_map[p] for p in top_v2_de2[:2])
+        de3_mentors = ", ".join(name_map[p] for p in top_v2_de3[:2])
+        v2_tag = f"V2ALL_5W_{v2_days_obs}D" if v2_days_obs > 0 else "V2ALL_WARMUP"
+        out["bot_meta_v2all"] = {
+            "probs_loto27": p_v2,
+            "allocations": _make_allocations(top5_v2, w_v2_alloc, budget_v2, p_v2, reasons_v2, v2_surge, v2_tag),
+            "is_event_surge": v2_surge,
+            "event_tags": v2_tag,
+            "de2_pick": v2_de2,
+            "de2_reason": f"Bạch thủ Đề v2All ({ev_label_v2}): học ngày thắng lãi cao từ {de2_mentors}" + (f" · playbook {pb_v2_de2[0]['draw_date']} (+{pb_v2_de2[0]['pnl_cb']:,.0f} cb)" if pb_v2_de2 else ""),
+            "de3_pick": v2_de3,
+            "de3_reason": f"3 càng Đề v2All ({ev_label_v2}): học ngày thắng lãi cao từ {de3_mentors}" + (f" · playbook {pb_v2_de3[0]['draw_date']} (+{pb_v2_de3[0]['pnl_cb']:,.0f} cb)" if pb_v2_de3 else ""),
+            "de_dan_picks": v2_dan_nums,
+            "de_dan_label": v2_dan_label,
+            "xien_picks": v2_xien_tickets,
+            "recovery_mult": rec_v2,
+            "loss_streak": st_v2,
+        }
 
         return out
 

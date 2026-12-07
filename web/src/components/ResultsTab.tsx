@@ -232,6 +232,7 @@ export function ResultsTab({
                       const isInDebt = Number(b.ending_cb) < 0;
                       const isYtBot = String(b.agent_id || "").startsWith("bot_yt_");
                       const isMeta = b.agent_id === "bot_meta_adaptive";
+                      const isV2All = b.agent_id === "bot_meta_v2all";
                       return (
                         <tr
                           key={b.agent_id}
@@ -253,12 +254,27 @@ export function ResultsTab({
                               {b.display_name}
                             </button>{" "}
                             {isYtBot && <span className="badge badge-blue">YT RAG</span>}
-                            {isMeta && <span className="badge badge-green">Tự Học</span>}
+                            {isMeta && <span className="badge badge-green">Tự Học v1</span>}
+                            {isV2All && <span className="badge badge-red">v2All 5 Ví</span>}
                             {b.frame_badge && (
                               <div style={{ marginTop: 2 }}>
                                 <span className="badge badge-amber">{b.frame_badge}</span>
                               </div>
                             )}
+                            <div style={{ fontSize: 11, color: "#64748b", marginTop: 2 }}>
+                              {b.never_won_in_window ? (
+                                <span className="badge badge-gray">Chưa thắng ({b.window_total_days || 365}k)</span>
+                              ) : b.days_since_last_win === 0 && b.last_win_date ? (
+                                <span className="badge badge-green">★ Vừa thắng {b.last_win_date} (0 ngày)</span>
+                              ) : b.last_win_date ? (
+                                <span className="badge badge-amber">
+                                  Thắng gần nhất {b.last_win_date} · {b.days_since_last_win} ngày chưa thắng
+                                </span>
+                              ) : null}{" "}
+                              {b.total_win_days > 0 && (
+                                <span style={{ marginLeft: 3 }}>({b.total_win_days} ngày thắng)</span>
+                              )}
+                            </div>
                             <div style={{ fontSize: 11, color: "#64748b" }}>
                               {b.category} · <span style={{ color: "#1d4ed8" }}>Xem chi tiết →</span>
                             </div>

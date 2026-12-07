@@ -143,6 +143,26 @@ CREATE TABLE IF NOT EXISTS pipeline_runs (
     detail_json TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_pipeline_runs_at ON pipeline_runs(run_at DESC);
+
+CREATE TABLE IF NOT EXISTS win_day_journal (
+    draw_date TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    target_kind TEXT NOT NULL,
+    stake_cb REAL NOT NULL,
+    gross_return_cb REAL NOT NULL,
+    net_pnl_cb REAL NOT NULL,
+    roi_day_pct REAL NOT NULL,
+    is_big_win INTEGER NOT NULL DEFAULT 0,
+    actual_gdb TEXT NOT NULL DEFAULT '',
+    winning_picks_json TEXT NOT NULL,
+    all_picks_json TEXT NOT NULL,
+    reasoning_summary TEXT NOT NULL DEFAULT '',
+    active_events_json TEXT NOT NULL DEFAULT '[]',
+    days_gap_before_win INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (draw_date, agent_id, target_kind)
+);
+CREATE INDEX IF NOT EXISTS idx_win_journal_target ON win_day_journal(target_kind, draw_date DESC);
+CREATE INDEX IF NOT EXISTS idx_win_journal_agent ON win_day_journal(agent_id, target_kind, draw_date DESC);
 """
 
 
@@ -321,3 +341,209 @@ def fetch_pipeline_runs(conn: sqlite3.Connection, limit: int = 20) -> list[dict[
             d["detail"] = {}
         out.append(d)
     return out
+
+
+def fetch_win_drought_map(
+    conn: sqlite3.Connection,
+    target_kind: str | None = None,
+) -> dict[Any, dict[str, Any]]:
+    """
+    Compute exact Win-Day & Drought stats ('bao ngày chưa thắng') across the full settled window:
+      - If `target_kind` is given: returns {agent_id: {...}}
+      - If `target_kind` is None: returns {(agent_id, target_kind): {...}}
+    """
+    ensure_schema(conn)
+    settled_rows = conn.execute(
+        "SELECT DISTINCT draw_date FROM daily_portfolio WHERE target_kind = 'lo2_nhay' ORDER BY draw_date ASC"
+    ).fetchall()
+    settled_dates = [str(r["draw_date"]) for r in settled_rows]
+    n_settled = len(settled_dates)
+    date_to_idx = {d: i for i, d in enumerate(settled_dates)}
+    latest_idx = max(0, n_settled - 1)
+    latest_date = settled_dates[-1] if settled_dates else None
+
+    if target_kind:
+        rows = conn.execute(
+            """
+            SELECT agent_id, target_kind, draw_date, net_pnl_cb, roi_day_pct, is_big_win
+            FROM win_day_journal
+            WHERE target_kind = ?
+            ORDER BY draw_date ASC
+            """,
+            (target_kind,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """
+            SELECT agent_id, target_kind, draw_date, net_pnl_cb, roi_day_pct, is_big_win
+            FROM win_day_journal
+            ORDER BY draw_date ASC
+            """
+        ).fetchall()
+
+    grouped: dict[tuple[str, str], list[sqlite3.Row]] = {}
+    for r in rows:
+        grouped.setdefault((str(r["agent_id"]), str(r["target_kind"])), []).append(r)
+
+    agent_ids = [str(r["agent_id"]) for r in conn.execute("SELECT agent_id FROM agents").fetchall()]
+    targets = [target_kind] if target_kind else ["lo2_nhay", "de2", "de3", "de_dan", "xien"]
+
+    out: dict[Any, dict[str, Any]] = {}
+    for aid in agent_ids:
+        for tk in targets:
+            wins = grouped.get((aid, tk), [])
+            total_wins = len(wins)
+            big_wins = sum(1 for w in wins if int(w["is_big_win"]) > 0)
+            if total_wins > 0:
+                last_w = wins[-1]
+                last_win_date = str(last_w["draw_date"])
+                last_win_pnl = float(last_w["net_pnl_cb"])
+                last_idx = date_to_idx.get(last_win_date, latest_idx)
+                days_since = max(0, latest_idx - last_idx)
+                best_w = max(wins, key=lambda x: float(x["net_pnl_cb"]))
+                best_pnl = float(best_w["net_pnl_cb"])
+                best_date = str(best_w["draw_date"])
+                avg_gap = round(n_settled / total_wins, 1) if n_settled > 0 else 0.0
+                never_won = False
+            else:
+                last_win_date = None
+                last_win_pnl = 0.0
+                days_since = n_settled
+                best_pnl = 0.0
+                best_date = None
+                avg_gap = None
+                never_won = True
+
+            stat = {
+                "last_win_date": last_win_date,
+                "last_win_pnl_cb": round(last_win_pnl, 0),
+                "days_since_last_win": int(days_since),
+                "never_won_in_window": never_won,
+                "total_win_days": int(total_wins),
+                "big_win_days": int(big_wins),
+                "window_total_days": int(n_settled),
+                "avg_days_between_wins": avg_gap,
+                "best_win_pnl_cb": round(best_pnl, 0),
+                "best_win_date": best_date,
+                "latest_settled_date": latest_date,
+            }
+            out[aid if target_kind else (aid, tk)] = stat
+    return out
+
+
+def fetch_win_day_journal(
+    conn: sqlite3.Connection,
+    target_kind: str | None = None,
+    agent_id: str | None = None,
+    event_code: str | None = None,
+    min_pnl_cb: float | None = None,
+    only_big_wins: bool = False,
+    limit: int = 60,
+) -> list[dict[str, Any]]:
+    """Query marked winning days with full predicted picks, reasoning, actual GDB, gap before win & active events."""
+    ensure_schema(conn)
+    clauses: list[str] = []
+    params: list[Any] = []
+    if target_kind and target_kind != "all":
+        clauses.append("w.target_kind = ?")
+        params.append(target_kind)
+    if agent_id:
+        clauses.append("w.agent_id = ?")
+        params.append(agent_id)
+    if min_pnl_cb is not None:
+        clauses.append("w.net_pnl_cb >= ?")
+        params.append(float(min_pnl_cb))
+    if only_big_wins:
+        clauses.append("w.is_big_win = 1")
+    if event_code:
+        clauses.append("w.active_events_json LIKE ?")
+        params.append(f'%"{event_code}"%')
+
+    where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    sql = f"""
+    SELECT w.*, a.display_name, a.category
+    FROM win_day_journal w
+    LEFT JOIN agents a ON a.agent_id = w.agent_id
+    {where_sql}
+    ORDER BY w.draw_date DESC, w.net_pnl_cb DESC
+    LIMIT ?
+    """
+    params.append(int(limit))
+    rows = conn.execute(sql, tuple(params)).fetchall()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        d = dict(r)
+        for jf, key_out in (
+            ("winning_picks_json", "winning_picks"),
+            ("all_picks_json", "all_picks"),
+            ("active_events_json", "active_events"),
+        ):
+            try:
+                d[key_out] = json.loads(d.pop(jf) or "[]")
+            except json.JSONDecodeError:
+                d[key_out] = []
+        d["is_big_win"] = bool(d.get("is_big_win", 0))
+        out.append(d)
+    return out
+
+
+def fetch_event_win_breakdown(
+    conn: sqlite3.Connection,
+    target_kind: str = "all",
+    agent_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Aggregate which EVT_* events appeared on winning days, alongside total winning pnl & big-win count."""
+    ensure_schema(conn)
+    clauses: list[str] = []
+    params: list[Any] = []
+    if target_kind and target_kind != "all":
+        clauses.append("target_kind = ?")
+        params.append(target_kind)
+    if agent_id:
+        clauses.append("agent_id = ?")
+        params.append(agent_id)
+    where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    rows = conn.execute(
+        f"SELECT active_events_json, net_pnl_cb, is_big_win FROM win_day_journal {where_sql}",
+        tuple(params),
+    ).fetchall()
+
+    stats: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        try:
+            evs = json.loads(r["active_events_json"] or "[]")
+        except json.JSONDecodeError:
+            evs = []
+        pnl = float(r["net_pnl_cb"])
+        bw = 1 if int(r["is_big_win"]) > 0 else 0
+        if not evs:
+            bucket = stats.setdefault(
+                "NO_EVENT_NORMAL",
+                {"event_code": "NO_EVENT_NORMAL", "title": "Ngày thường (không có sự kiện)", "win_count": 0, "big_win_count": 0, "total_pnl_cb": 0.0},
+            )
+            bucket["win_count"] += 1
+            bucket["big_win_count"] += bw
+            bucket["total_pnl_cb"] += pnl
+            continue
+        seen_codes: set[str] = set()
+        for ev in evs:
+            code = str(ev.get("code") or ev.get("event_code") or "")
+            if not code or code in seen_codes:
+                continue
+            seen_codes.add(code)
+            bucket = stats.setdefault(
+                code,
+                {"event_code": code, "title": str(ev.get("title") or code), "win_count": 0, "big_win_count": 0, "total_pnl_cb": 0.0},
+            )
+            bucket["win_count"] += 1
+            bucket["big_win_count"] += bw
+            bucket["total_pnl_cb"] += pnl
+
+    out = list(stats.values())
+    for item in out:
+        item["total_pnl_cb"] = round(float(item["total_pnl_cb"]), 0)
+        item["avg_pnl_cb"] = round(float(item["total_pnl_cb"]) / max(1, int(item["win_count"])), 0)
+    out.sort(key=lambda x: (x["win_count"], x["total_pnl_cb"]), reverse=True)
+    return out
+
+

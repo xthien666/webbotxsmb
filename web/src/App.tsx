@@ -244,7 +244,7 @@ export default function App() {
     }
   }
 
-  const totalBotsCount = leaderboard?.agents?.length || health?.total_bots || 19;
+  const totalBotsCount = leaderboard?.agents?.length || health?.total_bots || 20;
 
   return (
     <div>

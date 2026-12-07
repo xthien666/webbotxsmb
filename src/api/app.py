@@ -20,8 +20,11 @@ from src.arena.db import (
     connect_db,
     ensure_schema,
     fetch_daily_events,
+    fetch_event_win_breakdown,
     fetch_leaderboard,
     fetch_pipeline_runs,
+    fetch_win_day_journal,
+    fetch_win_drought_map,
     get_db_path,
     get_latest_commitment_date,
     get_latest_settled_date,
@@ -172,6 +175,19 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
     def arena_leaderboard(target: str = Query(default="lo2_nhay", pattern="^(lo2_nhay|de2|de3|de_dan|xien)$")) -> dict[str, Any]:
         conn = connect_db(_ensure_db())
         lb = fetch_leaderboard(conn, target_kind=target)
+        drought_map = fetch_win_drought_map(conn, target_kind=target)
+        for row in lb:
+            wt = drought_map.get(row["agent_id"]) or {}
+            row["last_win_date"] = wt.get("last_win_date")
+            row["last_win_pnl_cb"] = wt.get("last_win_pnl_cb", 0.0)
+            row["days_since_last_win"] = wt.get("days_since_last_win", 0)
+            row["never_won_in_window"] = wt.get("never_won_in_window", False)
+            row["total_win_days"] = wt.get("total_win_days", 0)
+            row["big_win_days"] = wt.get("big_win_days", 0)
+            row["window_total_days"] = wt.get("window_total_days", 0)
+            row["avg_days_between_wins"] = wt.get("avg_days_between_wins")
+            row["best_win_pnl_cb"] = wt.get("best_win_pnl_cb", 0.0)
+            row["best_win_date"] = wt.get("best_win_date")
         latest_settled = get_latest_settled_date(conn, target_kind=target)
         latest_commit = get_latest_commitment_date(conn)
         conn.close()
@@ -239,6 +255,7 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
         events = fetch_daily_events(conn, target_date)
         lb = fetch_leaderboard(conn, target_kind=target)
         runtime_map = load_bot_runtime_states(conn)
+        drought_map = fetch_win_drought_map(conn, target_kind=target)
 
         bots_view: list[dict[str, Any]] = []
         if not pub["picks_hidden"]:
@@ -274,8 +291,11 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
                     fr = rt["frame"]
                     frame_badge = f"Khung {fr.get('max_days', 3)}N · Số {int(fr['num']):02d} (Ngày {fr.get('day', 1)}/{fr.get('max_days', 3)})"
                 elif aid == "bot_meta_adaptive" and rt.get("days_observed"):
-                    frame_badge = f"Tự học {int(rt['days_observed'])} kỳ"
+                    frame_badge = f"Tự học v1 · {int(rt['days_observed'])} kỳ"
+                elif aid == "bot_meta_v2all" and rt.get("days_observed"):
+                    frame_badge = f"v2All 5 Ví · {int(rt['days_observed'])} kỳ"
 
+                wt = drought_map.get(aid) or {}
                 bots_view.append(
                     {
                         "rank": agent["rank"],
@@ -293,6 +313,12 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
                         "v3_weight": agent["v3_weight"],
                         "referee_label": agent["referee_label"],
                         "frame_badge": frame_badge,
+                        "last_win_date": wt.get("last_win_date"),
+                        "days_since_last_win": wt.get("days_since_last_win", 0),
+                        "never_won_in_window": wt.get("never_won_in_window", False),
+                        "total_win_days": wt.get("total_win_days", 0),
+                        "window_total_days": wt.get("window_total_days", 0),
+                        "best_win_pnl_cb": wt.get("best_win_pnl_cb", 0.0),
                         "active_picks": target_picks,
                         "lo2_picks": g["lo2_nhay"],
                         "de2_picks": g["de2"],
@@ -503,9 +529,10 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
             raise HTTPException(status_code=404, detail=f"Không tìm thấy AI Bot `{agent_id}`.")
 
         runtime_all = load_bot_runtime_states(conn)
+        drought_all_map = fetch_win_drought_map(conn, target_kind=None)
         my_runtime = runtime_all.get(agent_id) or {}
+        name_map_all = {a.agent_id: a.display_name for a in AGENT_CATALOG}
         if agent_id == "bot_meta_adaptive":
-            name_map = {a.agent_id: a.display_name for a in AGENT_CATALOG}
             pe = my_runtime.get("peer_ewma") or {}
             ranked_peers = []
             for pid, st_p in pe.items():
@@ -515,7 +542,7 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
                     ranked_peers.append(
                         {
                             "agent_id": pid,
-                            "display_name": name_map.get(pid, pid),
+                            "display_name": name_map_all.get(pid, pid),
                             "ewma_hit_rate_pct": round(((h + 8.0 * 0.2382) / (tr + 8.0)) * 100.0, 2),
                         }
                     )
@@ -525,10 +552,44 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
                 "top_learned_peers": ranked_peers[:5],
                 "recent_lessons": list(my_runtime.get("recent_lessons") or [])[:6],
             }
+        elif agent_id == "bot_meta_v2all":
+            t_peer = my_runtime.get("target_peer_ewma") or {}
+            playbooks = my_runtime.get("high_profit_playbooks") or {}
+            target_top_peers: dict[str, list[dict[str, Any]]] = {}
+            for tk in ALL_TARGET_KINDS:
+                tk_p = t_peer.get(tk) or {}
+                ranked_tk = []
+                for pid, st_p in tk_p.items():
+                    d_v = float(st_p.get("days", 0.0))
+                    w_v = float(st_p.get("wins", 0.0))
+                    ps_v = float(st_p.get("profit_score", 0.0))
+                    bw_v = int(round(float(st_p.get("big_wins", 0.0))))
+                    tot_pnl = float(st_p.get("total_win_pnl_cb", 0.0))
+                    if d_v > 0:
+                        ranked_tk.append(
+                            {
+                                "agent_id": pid,
+                                "display_name": name_map_all.get(pid, pid),
+                                "win_rate_pct": round((w_v / max(d_v, 1e-6)) * 100.0, 2),
+                                "profit_score": round(ps_v / max(d_v, 1.0), 3),
+                                "big_wins": bw_v,
+                                "total_win_pnl_cb": round(tot_pnl, 0),
+                            }
+                        )
+                ranked_tk.sort(key=lambda x: (x["profit_score"], x["big_wins"], x["win_rate_pct"]), reverse=True)
+                target_top_peers[tk] = ranked_tk[:5]
+            my_runtime = {
+                "mode": "v2all",
+                "days_observed": int(my_runtime.get("days_observed", 0)),
+                "target_top_peers": target_top_peers,
+                "high_profit_playbooks": {tk: list(playbooks.get(tk) or [])[:8] for tk in ALL_TARGET_KINDS},
+                "recent_lessons": list(my_runtime.get("recent_lessons") or [])[:8],
+            }
 
         targets_summary: dict[str, dict[str, Any]] = {}
         for tk in ALL_TARGET_KINDS:
             r_tk = lb_all_targets[tk][agent_id]
+            wt_tk = drought_all_map.get((agent_id, tk)) or {}
             targets_summary[tk] = {
                 "target": tk,
                 "short_name": target_meta_map[tk]["short_name"],
@@ -540,7 +601,19 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
                 "hit_rate_30d_pct": round(float(r_tk["hit_rate_30d"]) * 100.0, 2),
                 "hit_rate_all_pct": round(float(r_tk["hit_rate_all"]) * 100.0, 2),
                 "referee_label": r_tk["referee_label"],
+                "last_win_date": wt_tk.get("last_win_date"),
+                "days_since_last_win": wt_tk.get("days_since_last_win", 0),
+                "never_won_in_window": wt_tk.get("never_won_in_window", False),
+                "total_win_days": wt_tk.get("total_win_days", 0),
+                "big_win_days": wt_tk.get("big_win_days", 0),
+                "window_total_days": wt_tk.get("window_total_days", 0),
+                "avg_days_between_wins": wt_tk.get("avg_days_between_wins"),
+                "best_win_pnl_cb": wt_tk.get("best_win_pnl_cb", 0.0),
+                "best_win_date": wt_tk.get("best_win_date"),
             }
+        active_win_tracker = drought_all_map.get((agent_id, target)) or {}
+        win_days_archive = fetch_win_day_journal(conn, target_kind=target, agent_id=agent_id, limit=40)
+        win_event_breakdown = fetch_event_win_breakdown(conn, target_kind=target, agent_id=agent_id)
 
         target_date = get_latest_commitment_date(conn)
         c_row = (
@@ -799,7 +872,59 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
                 "xien_roi_pct": round(float(xi_row.get("cumulative_roi", 0.0)) * 100.0, 2),
             },
             "today": today_info,
+            "win_tracker": active_win_tracker,
+            "win_days_archive": win_days_archive,
+            "win_event_breakdown": win_event_breakdown,
             "recent_history": recent_history,
+        }
+
+    @app.get("/api/v1/arena/win-days")
+    def arena_win_days(
+        target: str = Query(default="de2", pattern="^(all|lo2_nhay|de2|de3|de_dan|xien)$"),
+        agent_id: str | None = Query(default=None),
+        event_code: str | None = Query(default=None),
+        only_big_wins: bool = Query(default=False),
+        limit: int = Query(default=60, ge=1, le=200),
+    ) -> dict[str, Any]:
+        """Cross-bot searchable Win-Day Journal, Drought Tracker ('bao ngày chưa thắng') & Event Breakdown."""
+        conn = connect_db(_ensure_db())
+        tk_filter = None if target == "all" else target
+        win_days = fetch_win_day_journal(
+            conn,
+            target_kind=tk_filter,
+            agent_id=agent_id,
+            event_code=event_code,
+            only_big_wins=only_big_wins,
+            limit=limit,
+        )
+        ev_breakdown = fetch_event_win_breakdown(conn, target_kind=target, agent_id=agent_id)
+        summary_by_bot: list[dict[str, Any]] = []
+        if target != "all":
+            lb_tk = fetch_leaderboard(conn, target_kind=target)
+            drought_tk = fetch_win_drought_map(conn, target_kind=target)
+            for r in lb_tk:
+                aid_r = r["agent_id"]
+                wt = drought_tk.get(aid_r) or {}
+                summary_by_bot.append(
+                    {
+                        "rank": int(r["rank"]),
+                        "agent_id": aid_r,
+                        "display_name": r["display_name"],
+                        "category": r["category"],
+                        "ending_cb": float(r["ending_cb"]),
+                        "cumulative_roi_pct": round(float(r["cumulative_roi"]) * 100.0, 2),
+                        **wt,
+                    }
+                )
+        conn.close()
+        return {
+            "target": target,
+            "agent_id": agent_id,
+            "event_code": event_code,
+            "only_big_wins": only_big_wins,
+            "summary_by_bot": summary_by_bot,
+            "event_win_breakdown": ev_breakdown,
+            "win_days": win_days,
         }
 
     @app.get("/api/v1/arena/commitments")

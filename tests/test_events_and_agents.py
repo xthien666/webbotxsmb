@@ -39,11 +39,12 @@ def test_19_agents_produce_valid_probs_5_wallets_and_causal_events() -> None:
     decs = council.decide_all_bots(
         X[idx], feat_idx, meta.iloc[idx], idx, bankrolls, statuses, events, streaks, include_live_llm_bot=False
     )
-    assert len(AGENT_CATALOG) == 19
-    assert len(decs) == 19
+    assert len(AGENT_CATALOG) == 20
+    assert len(decs) == 20
     yt_ids = [a.agent_id for a in AGENT_CATALOG if a.agent_id.startswith("bot_yt_")]
     assert len(yt_ids) == 7
     assert "bot_meta_adaptive" in decs
+    assert "bot_meta_v2all" in decs
 
     for am in AGENT_CATALOG:
         dec = decs[am.agent_id]
@@ -129,6 +130,7 @@ def test_runtime_state_persistence_and_meta_bot_learning() -> None:
     exported = council.export_runtime_state()
     assert "bot_yt_hoangminhbac" in exported
     assert "bot_meta_adaptive" in exported
+    assert "bot_meta_v2all" in exported
 
     # Reload into a fresh council & confirm state survives intact
     council2 = ArenaBotCouncil(initial_cb=10_000_000.0, root=root)
@@ -140,6 +142,18 @@ def test_runtime_state_persistence_and_meta_bot_learning() -> None:
     y_miss = np.zeros(100, dtype=np.float64)
     y_miss[[0, 1, 2, 3, 4]] = 1.0
     peer_picks = {a.agent_id: ["01", "02", "14"] for a in AGENT_CATALOG}
+    peer_outcomes = {
+        "xien": {
+            "bot_lo_gan": {
+                "stake_cb": 160_000.0,
+                "pnl_cb": 1_840_000.0,
+                "won": True,
+                "roi_pct": 1150.0,
+                "winning_picks": ["01-02 (×17)"],
+                "reasoning": "Xiên 2 lô gan",
+            }
+        }
+    }
     next_st = advance_runtime_state_on_settle(
         db_states=exported,
         draw_date="2026-12-06",
@@ -147,12 +161,15 @@ def test_runtime_state_persistence_and_meta_bot_learning() -> None:
         peer_picks_by_agent=peer_picks,
         active_event_codes=["EVT_HEAD_TAIL_MUTE"],
         martingale_pnl_cb=-270_000.0,
+        peer_target_outcomes=peer_outcomes,
     )
     assert next_st["bot_yt_hoangminhbac"]["frame"]["day"] == 2
     assert next_st["bot_yt_hoangminhbac"]["frame"]["num"] == 14
     assert next_st["bot_martingale"]["martingale_streak"] == 1
     assert next_st["bot_meta_adaptive"]["days_observed"] == 1
     assert len(next_st["bot_meta_adaptive"]["recent_lessons"]) == 1
+    assert next_st["bot_meta_v2all"]["days_observed"] == 1
+    assert len(next_st["bot_meta_v2all"]["high_profit_playbooks"]["xien"]) == 1
 
     # Simulate a HIT day on 14 -> frame MUST close & log HIT in frame_history!
     y_hit = np.zeros(100, dtype=np.float64)
