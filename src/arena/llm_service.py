@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -59,11 +60,14 @@ class GeminiRouter:
         if not self.is_configured():
             return None, "local_fallback"
 
-        models_to_try = (
-            [self.primary_model, self.lite_model]
-            if tier == "primary" and self.primary_model != self.lite_model
-            else [self.lite_model]
-        )
+        if self.primary_model != self.lite_model:
+            models_to_try = (
+                [self.primary_model, self.lite_model]
+                if tier == "primary"
+                else [self.lite_model, self.primary_model]
+            )
+        else:
+            models_to_try = [self.lite_model]
 
         for model_name in models_to_try:
             gen_cfg: dict[str, Any] = {
@@ -83,20 +87,26 @@ class GeminiRouter:
                 body["systemInstruction"] = {"parts": [{"text": system_instruction}]}
 
             url = f"{self.BASE_URL}/{model_name}:generateContent?key={self.api_key}"
-            try:
-                resp = requests.post(url, json=body, timeout=self.timeout)
-                if resp.status_code == 200:
-                    data = resp.json()
-                    cands = data.get("candidates") or []
-                    if cands:
-                        parts = cands[0].get("content", {}).get("parts") or []
-                        text = "".join(
-                            str(p.get("text", "")) for p in parts if not p.get("thought")
-                        ).strip()
-                        if text:
-                            return text, model_name
-            except Exception:
-                continue
+            for attempt in range(2):
+                try:
+                    resp = requests.post(url, json=body, timeout=self.timeout)
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        cands = data.get("candidates") or []
+                        if cands:
+                            parts = cands[0].get("content", {}).get("parts") or []
+                            text = "".join(
+                                str(p.get("text", "")) for p in parts if not p.get("thought")
+                            ).strip()
+                            if text:
+                                return text, model_name
+                        break
+                    if resp.status_code == 429 and attempt == 0:
+                        time.sleep(2.0)
+                        continue
+                    break
+                except Exception:
+                    break
 
         return None, "local_fallback"
 

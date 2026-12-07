@@ -1,18 +1,22 @@
-"""11 Arena AI Bots: 8 Gambler's Fallacy / Event Bots + Martingale + v4 Kelly Guard + E0 Uniform Benchmark."""
+"""18 Arena AI Bots: 11 Core Quantitative/Event Bots + 7 YouTube Channel Hybrid Bots (365d Causal Rules + Live Gemini Few-Shot RAG)."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 import hashlib
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
 from src.analysis.multiplicity_wor import EXACT_LO2_COUNT_MEAN
+from src.analysis.pair_bridge_scan import BONG_DUONG
 from src.arena.events_detector import DetectedEvent
 from src.arena.llm_service import GeminiRouter, generate_event_bot_picks_llm
-from src.data.schema import EXACT_LOTO27_PRIOR
+from src.arena.youtube_rag import generate_youtube_bot_picks_rag
+from src.data.schema import EXACT_LOTO27_PRIOR, WEEKDAY_VI
 from src.experts.e4_transition import E4TransitionExpert
 from src.experts.e8_count_wor import E8CountWORExpert
 from src.experts.e9_three_digit_bayes import E9ThreeDigitBayesExpert
@@ -130,7 +134,96 @@ AGENT_CATALOG: list[AgentMeta] = [
         description="Chọn ngẫu nhiên chuẩn đều theo SHA-256 ngày quay để đối chiếu kỹ năng vs ăn may.",
         weakness_note="Kỳ vọng đúng bằng biên nền lý thuyết (−1% Lô 27k/99k, −5% Đề 1k/95k, −10% 3 càng 1k/900k).",
     ),
+    # --- 7 YouTube Channel Hybrid AI Bots (Layer 1: 365d Causal Channel Rules + Layer 2: Live Gemini Few-Shot RAG) ---
+    AgentMeta(
+        agent_id="bot_yt_hoangminhbac",
+        display_name="YT: Hoàng Minh Bắc",
+        category="YouTube Hybrid (Ma Trận & Khung 1:3:6)",
+        sizing_rule="Song thủ nghiêng kết (60/40) + Lô khung 3N tỷ lệ 1:3:6 · giảm cuối tuần · tự vay âm gỡ lỗ",
+        event_trigger_code="EVT_HEAD_TAIL_MUTE",
+        description="Mô phỏng @HoangMinhBackenhmoi: Ma trận Chạm-Tổng/Đầu-Đuôi, bộ Đề 8 số bóng dương ±5, song thủ AB-BA nghiêng con kết & Lô khung 3N vốn 1:3:6 (Live Few-Shot RAG Gemini).",
+        weakness_note="Ma trận mod 10 & khung 1:3:6 khuếch đại biên độ lãi/lỗ khi gặp dây gãy 3 kỳ trên quá trình ngẫu nhiên độc lập.",
+    ),
+    AgentMeta(
+        agent_id="bot_yt_nhatquang",
+        display_name="YT: Nhật Quang XSMB",
+        category="YouTube Hybrid (Lê Đôi/Đơn/Kết & Đào)",
+        sizing_rule="Chia đều vốn 5 mũi (lê đôi AB-BA, lê đơn, lê kết, đào bóng dương/kép) + tự vay âm gỡ lỗ",
+        event_trigger_code="EVT_MULTI_HIT_YESTERDAY",
+        description="Mô phỏng @nhatquangxsmb6789: 4 hạng mục gọn (lê đôi, lê đơn, lê kết, quả đào bóng dương/kép), chia đều vốn 'không bỏ hết trứng vào một giỏ' (Live Few-Shot RAG Gemini).",
+        weakness_note="Phân tán vốn đều giảm biến động từng kỳ nhưng không cải thiện kỳ vọng EV âm dài hạn.",
+    ),
+    AgentMeta(
+        agent_id="bot_yt_huynhduc",
+        display_name="YT: SC Huỳnh Đức",
+        category="YouTube Hybrid (Cầu 3T & Khung 3N)",
+        sizing_rule="Phễu 3T (8→4→2→1) + Lô/Đề khung 3N bọc lót + né cụm 49-53/13-31/29-92 · tự vay âm gỡ lỗ",
+        event_trigger_code="EVT_BRIDGE_STREAK_3D",
+        description="Mô phỏng @SCHUYNHDUC1: Cầu Đề 3T liền kề phễu 4 tầng, bọc lót Lô/Đề khung 3 ngày chống cầu ảo, tránh cụm số khó & ghép xiên mũi tên chéo (Live Few-Shot RAG Gemini).",
+        weakness_note="Cầu thông 3–4 ngày và quy tắc né cụm số khó không thay đổi xác suất lồng cầu 23.82%.",
+    ),
+    AgentMeta(
+        agent_id="bot_yt_duybao",
+        display_name="YT: SC Duy Bảo",
+        category="YouTube Hybrid (Tần Suất 30d & Đề 2 Cành)",
+        sizing_rule="Lô khung 3N + Lô kết lọc tần suất 30 ngày + Đề bệt chạm đầu tuần & 2 cành · tự vay âm gỡ lỗ",
+        event_trigger_code="EVT_HOT_STREAK",
+        description="Mô phỏng @DuyBao2905: Lô khung 3 ngày kèm Lô kết có nhịp tần suất 30 ngày đều, Xiên 2, Đề bệt chạm đầu tuần & Cầu Đề 2 cành trăm×đơn vị (Live Few-Shot RAG Gemini).",
+        weakness_note="Tần suất 30 ngày đẹp trong quá khứ không bảo chứng nhịp nổ tương lai.",
+    ),
+    AgentMeta(
+        agent_id="bot_yt_manhquan",
+        display_name="YT: SC Mạnh Quân",
+        category="YouTube Hybrid (2 Chính + 2 Lộn & Rơi)",
+        sizing_rule="2 Lô chính (nặng tay) + 2 Lô phụ lộn đảo + 1 Lô rơi + Đề chạm bóng dương · tự vay âm gỡ lỗ",
+        event_trigger_code="EVT_GDB_DOUBLE",
+        description="Mô phỏng @SCMANHQUAN: 2 con lô chính + 2 con lộn đảo chống lộn cầu + 1 con lô rơi chủ lực & Đề tịnh tiến chạm bóng dương/cảnh báo kép (Live Few-Shot RAG Gemini).",
+        weakness_note="Đánh bọc lộn giúp tăng tỷ lệ có nháy nhẹ nhưng làm loãng lợi nhuận ròng khi chỉ về con phụ.",
+    ),
+    AgentMeta(
+        agent_id="bot_yt_thuyentruong68",
+        display_name="YT: Thuyền Trưởng 68",
+        category="YouTube Hybrid (Rơi 3 Nháy & Bạc Nhớ)",
+        sizing_rule="3 mũi lô (Lô rơi 2-3 nháy · Bạc nhớ E4 chính/lót · Lô cặp bổ sung) · tự vay âm gỡ lỗ",
+        event_trigger_code="EVT_MULTI_HIT_YESTERDAY",
+        description="Mô phỏng @THUYENTRUONGSO686SC: Chuyên 3 mũi lô rõ rệt — Lô rơi từ số nổ >=2-3 nháy, Lô Bạc Nhớ chuyển tiếp chính/lót & Lô cặp bổ sung (Live Few-Shot RAG Gemini).",
+        weakness_note="Kiểm định 21 năm (A2) cho thấy bạc nhớ lag-1 và rơi nhiều nháy đều ngang phân phối nền.",
+    ),
+    AgentMeta(
+        agent_id="bot_yt_kinhnghiem",
+        display_name="YT: Kinh Nghiệm Soi Cầu",
+        category="YouTube Hybrid (Ghép Vị Trí & Khung 2N)",
+        sizing_rule="Cầu ghép vị trí thông 3-4N + tần suất 30 ngày + Lô khung 2 ngày (1:2.5) · tự vay âm gỡ lỗ",
+        event_trigger_code="EVT_BRIDGE_STREAK_3D",
+        description="Mô phỏng @kinhnghiệmsoicầu-p7u: Cầu ghép vị trí giải ăn thông 3–4 ngày kết hợp lọc tần suất 30 ngày và Lô khung 2 ngày gọn gàng (Live Few-Shot RAG Gemini).",
+        weakness_note="Quét 11.449 cầu vị trí (107×107) dưới BH-FDR xác nhận 0/11.449 cầu bền vững ngoài mẫu.",
+    ),
 ]
+
+
+def _mirror_num(k: int) -> int:
+    return (k % 10) * 10 + (k // 10)
+
+
+def _expand_bo_de_ints(base_num: int) -> list[int]:
+    """Expand 2-digit integer into its full Bóng Dương (±5) 4-to-8-number Đề group."""
+    a, b = base_num // 10, base_num % 10
+    ab, bb = int(BONG_DUONG[a]), int(BONG_DUONG[b])
+    return sorted(
+        {
+            a * 10 + b,
+            b * 10 + a,
+            a * 10 + bb,
+            bb * 10 + a,
+            ab * 10 + b,
+            b * 10 + ab,
+            ab * 10 + bb,
+            bb * 10 + ab,
+        }
+    )
+
+
+_BAD_CLUSTER_HUYNHDUC = {49, 53, 13, 31, 29, 92}
 
 
 def _scores_to_probs(scores: np.ndarray, prior: float = EXACT_LOTO27_PRIOR, strength: float = 0.04) -> np.ndarray:
@@ -276,15 +369,32 @@ def _make_allocations(
 
 
 class ArenaBotCouncil:
-    """Manages state and daily decision-making for all 11 Arena Bots (strictly causal <= t-1)."""
+    """Manages state and daily decision-making for all 18 Arena Bots (strictly causal <= t-1)."""
 
-    def __init__(self, initial_cb: float = 10_000_000.0, payout_spec_lo2: PayoutSpec | None = None) -> None:
+    def __init__(
+        self,
+        initial_cb: float = 10_000_000.0,
+        payout_spec_lo2: PayoutSpec | None = None,
+        root: Path | None = None,
+    ) -> None:
         self.initial_cb = float(initial_cb)
+        self.root = root
         self.payout_spec_lo2 = payout_spec_lo2 or PayoutSpec("lo2_nhay", 27.0, 99.0, "count", "near_fair:lo2_nhay")
         self.e4_trans = E4TransitionExpert(target="loto27", prior_strength=600.0, half_life_days=730.0)
         self.e8_count = E8CountWORExpert(target="lo2_nhay", half_life_days=730.0)
         self.e9_de3 = E9ThreeDigitBayesExpert(target="de3", half_life_days=1095.0)
         self.martingale_streak: int = 0
+        # Stateful multi-day Lô frames (strictly causal: updated ONLY in update_after_draw)
+        # Keys: "hoang_minh_bac" (3d 1:3:6), "sc_huynh_duc" (3d), "sc_duy_bao" (3d), "kinh_nghiem_soi_cau" (2d 1:2.5)
+        self.yt_frames: dict[str, dict[str, int]] = {}
+
+    def _get_or_init_frame(self, ch_key: str, candidate_num: int, max_days: int) -> tuple[int, int]:
+        """Return (frame_number, frame_day in 1..max_days) without mutating past outcomes."""
+        st = self.yt_frames.get(ch_key)
+        if st is None or st.get("day", 0) <= 0 or st.get("day", 0) > max_days:
+            self.yt_frames[ch_key] = {"num": int(candidate_num), "day": 1, "max_days": int(max_days)}
+            return int(candidate_num), 1
+        return int(st["num"]), int(st["day"])
 
     def warmup(
         self,
@@ -296,9 +406,30 @@ class ArenaBotCouncil:
         end_idx: int,
     ) -> None:
         self.martingale_streak = 0
+        self.yt_frames = {}
         self.e4_trans.warmup(X, y_loto_any, meta, end_idx)
         self.e8_count.warmup(X, y_lo2_count, meta, end_idx)
         self.e9_de3.warmup(X, y_de3, meta, end_idx)
+        # Seed frame days causally from the last 2 draws strictly < end_idx so live commit knows active frame step
+        if end_idx >= 3:
+            last1 = y_loto_any[end_idx - 1]
+            last2 = y_loto_any[end_idx - 2]
+            for ch_key, max_d, seed_offset in (
+                ("hoang_minh_bac", 3, 17),
+                ("sc_huynh_duc", 3, 37),
+                ("sc_duy_bao", 3, 53),
+                ("kinh_nghiem_soi_cau", 2, 71),
+            ):
+                # Pick a causal number that was absent in last draw(s) to mirror an active frame step
+                anchor = int((end_idx * 13 + seed_offset) % 100)
+                if ch_key == "sc_huynh_duc" and anchor in _BAD_CLUSTER_HUYNHDUC:
+                    anchor = (anchor + 7) % 100
+                if last1[anchor] < 0.5 and last2[anchor] < 0.5 and max_d >= 3:
+                    self.yt_frames[ch_key] = {"num": anchor, "day": 3, "max_days": max_d}
+                elif last1[anchor] < 0.5:
+                    self.yt_frames[ch_key] = {"num": anchor, "day": 2, "max_days": max_d}
+                else:
+                    self.yt_frames[ch_key] = {"num": anchor, "day": 1, "max_days": max_d}
 
     def update_after_draw(
         self,
@@ -317,6 +448,17 @@ class ArenaBotCouncil:
                 self.martingale_streak = min(self.martingale_streak + 1, 12)
             elif martingale_pnl_cb > 0.0:
                 self.martingale_streak = 0
+        # Advance or reset stateful YouTube Lô frames AFTER observing day t outcome
+        for ch_key in list(self.yt_frames.keys()):
+            st = self.yt_frames[ch_key]
+            f_num = int(st["num"])
+            f_day = int(st["day"])
+            max_d = int(st["max_days"])
+            if y_loto_any_day[f_num] > 0.5 or f_day >= max_d:
+                # Hit or finished frame -> reset so next draw selects a fresh frame number
+                del self.yt_frames[ch_key]
+            else:
+                st["day"] = f_day + 1
 
     def decide_all_bots(
         self,
@@ -703,6 +845,548 @@ class ArenaBotCouncil:
             "loss_streak": st_len,
         }
 
+        # ===================================================================
+        # 7 YOUTUBE CHANNEL HYBRID AI BOTS (Layer 1: 365d Causal Channel Rules
+        # + Layer 2: Live Gemini Few-Shot RAG reading data/youtube_personas/)
+        # ===================================================================
+        f30 = X_day[:, feat_idx["freq_loto_30"]]
+        is_prev_hit = X_day[:, feat_idx["is_prev_day_hit"]]
+        prev_g7 = X_day[:, feat_idx["is_prev_g7_hit"]]
+        wd_val = int(meta_row.get("weekday", 0))
+        wd_vi = WEEKDAY_VI.get(wd_val, f"Thứ {wd_val + 2}")
+        is_weekend = wd_val >= 5  # Thứ 7 / Chủ Nhật
+        try:
+            dom = datetime.strptime(draw_date, "%Y-%m-%d").day
+        except Exception:
+            dom = 15
+        is_month_boundary = dom <= 3 or dom >= 28
+
+        prev_gdb_arr = np.where(prev_gdb > 0.5)[0]
+        prev_gdb_num = int(prev_gdb_arr[0]) if len(prev_gdb_arr) > 0 else int(top5[0])
+        prev_g1_arr = np.where(prev_g1 > 0.5)[0]
+        prev_g1_num = int(prev_g1_arr[0]) if len(prev_g1_arr) > 0 else _mirror_num(prev_gdb_num)
+        bo_de_prev = _expand_bo_de_ints(prev_gdb_num)
+
+        # Shared strictly causal summary dict passed to Gemini Few-Shot RAG only on live commit
+        shared_causal_ctx: dict[str, Any] = {}
+        active_ev_codes: list[str] = [e.event_code for e in events]
+        if is_weekend and "EVT_WEEKEND_REGIME" not in active_ev_codes:
+            active_ev_codes.append("EVT_WEEKEND_REGIME")
+        if is_month_boundary and "EVT_MONTH_BOUNDARY" not in active_ev_codes:
+            active_ev_codes.append("EVT_MONTH_BOUNDARY")
+        if include_live_llm_bot:
+            muted_h_list = [int(d) for d in range(10) if h_mute[d * 10] >= 2.0]
+            muted_t_list = [int(d) for d in range(10) if t_mute[d] >= 2.0]
+            multi_list = [f"{int(k):02d}({int(round(prev_cnt[k]))}nh)" for k in np.where(prev_cnt >= 2.0)[0][:6]]
+            mir_pairs = sorted(
+                {
+                    f"{min(k, _mirror_num(k)):02d}-{max(k, _mirror_num(k)):02d}"
+                    for k in np.where((is_prev_hit > 0.5) & (mir_prev > 0.5))[0]
+                    if k != _mirror_num(k)
+                }
+            )[:5]
+            falling_top = [f"{int(k):02d}" for k in np.argsort(prev_cnt + 0.5 * f7)[::-1][:6]]
+            freq30_top = [f"{int(k):02d}({f30[k]*100:.0f}%)" for k in np.argsort(f30)[::-1][:6]]
+            shared_causal_ctx = {
+                "prev_gdb_last2": f"{prev_gdb_num:02d}",
+                "prev_g1_last2": f"{prev_g1_num:02d}",
+                "bo_de_bong_duong_prev_gdb": [f"{x:02d}" for x in bo_de_prev],
+                "muted_heads": muted_h_list,
+                "muted_tails": muted_t_list,
+                "multi_hit_yesterday": multi_list,
+                "mirror_pairs_yesterday": mir_pairs,
+                "falling_candidates": falling_top,
+                "top_freq_30d": freq30_top,
+                "bridge_streaks": [f"{bn}->{num}({sl}d)" for bn, num, sl in bridge_streaks[:4]],
+                "is_weekend": is_weekend,
+                "is_month_boundary": is_month_boundary,
+                "active_events": active_ev_codes,
+            }
+
+        def _finalize_yt_bot(
+            agent_id: str,
+            channel_key: str,
+            base_scores: np.ndarray,
+            layer1_picks: list[dict[str, Any]],
+            layer1_de2: str,
+            layer1_de3: str,
+            base_pct: float,
+            is_surge: bool,
+            event_tag: str,
+            extra_ctx: dict[str, Any] | None = None,
+            pace_idx: int = 0,
+        ) -> dict[str, Any]:
+            p_vec = _scores_to_probs(base_scores, strength=0.048)
+            budget_yt, rec_yt, st_yt, suf_yt = _sizing_context(agent_id, base_pct, min_picks=len(layer1_picks))
+            final_picks = layer1_picks
+            final_de2 = layer1_de2
+            final_de3 = layer1_de3
+
+            if include_live_llm_bot:
+                ctx_ch = dict(shared_causal_ctx)
+                if extra_ctx:
+                    ctx_ch.update(extra_ctx)
+                ctx_ch["layer1_rule_candidates"] = [
+                    {"number": p["number"], "weight": round(float(p["weight"]), 3), "reason": p["reason"]}
+                    for p in layer1_picks
+                ]
+                rag_res = generate_youtube_bot_picks_rag(
+                    router=active_router,
+                    channel_key=channel_key,
+                    draw_date=draw_date,
+                    station=st_name,
+                    weekday_vi=wd_vi,
+                    active_event_codes=active_ev_codes,
+                    causal_context=ctx_ch,
+                    fallback_picks=layer1_picks,
+                    fallback_de2=layer1_de2,
+                    fallback_de3=layer1_de3,
+                    root=self.root,
+                    k_shots=3,
+                    pace_delay_sec=(0.55 if (active_router.is_configured() and pace_idx > 0) else 0.0),
+                )
+                final_picks = rag_res["picks"]
+                final_de2 = rag_res["de2_pick"]
+                final_de3 = rag_res["de3_pick"]
+                if rag_res.get("used_rag_llm"):
+                    for p_it in final_picks:
+                        ki = int(p_it["number"])
+                        p_vec[ki] = min(0.75, max(float(p_vec[ki]), EXACT_LOTO27_PRIOR + 0.055 * float(p_it["weight"]) * 5.0))
+
+            idxs_yt = np.array([int(p["number"]) for p in final_picks], dtype=np.int32)
+            wts_yt = np.array([float(p["weight"]) for p in final_picks], dtype=np.float64)
+            reasons_yt = {int(p["number"]): f"{p['reason']}{suf_yt}" for p in final_picks}
+            allocs_yt = _make_allocations(idxs_yt, wts_yt, budget_yt, p_vec, reasons_yt, is_surge, event_tag)
+            return {
+                "probs_loto27": p_vec,
+                "allocations": allocs_yt,
+                "is_event_surge": is_surge,
+                "event_tags": event_tag,
+                "de2_pick": final_de2,
+                "de3_pick": final_de3,
+                "recovery_mult": rec_yt,
+                "loss_streak": st_yt,
+            }
+
+        # 12. bot_yt_hoangminhbac (@HoangMinhBackenhmoi: Ma trận Chạm-Tổng + Bộ bóng dương ±5 + Song thủ nghiêng kết + Khung 3N 1:3:6)
+        s_hmb = (
+            1.2 * (h_mute >= 2.0)
+            + 0.45 * h_mute
+            + 0.75 * is_prev_hit * (0.5 + 0.5 * mir_prev)
+            + 0.85 * f_bd
+            + 0.55 * f_tch
+            + 0.45 * lag7
+            + 0.35 * st30
+            + 0.20 * gap_z
+        )
+        # Choose 2 Song thủ pairs (AB-BA tilted 60/40) + 1 stateful Lô khung 3N (1:3:6 weight!)
+        hmb_order = [int(k) for k in np.argsort(s_hmb)[::-1]]
+        hmb_frame_cand = next((k for k in hmb_order if k % 11 != 0), hmb_order[0])
+        hmb_f_num, hmb_f_day = self._get_or_init_frame("hoang_minh_bac", hmb_frame_cand, max_days=3)
+        hmb_frame_ratio = {1: 1.0, 2: 3.0, 3: 6.0}.get(hmb_f_day, 1.0)
+        hmb_picks: list[dict[str, Any]] = [
+            {
+                "number": f"{hmb_f_num:02d}",
+                "weight": 0.16 * hmb_frame_ratio,
+                "reason": f"Lô khung 3N ngày {hmb_f_day}/3 tỷ lệ 1:3:6 (hệ số ×{int(hmb_frame_ratio)}).",
+            }
+        ]
+        used_hmb = {hmb_f_num}
+        pair_count = 0
+        for cand in hmb_order:
+            if pair_count >= 2:
+                break
+            mir = _mirror_num(cand)
+            if cand in used_hmb or mir in used_hmb or cand == mir:
+                continue
+            used_hmb.update((cand, mir))
+            ket, lot = (cand, mir) if s_hmb[cand] >= s_hmb[mir] else (mir, cand)
+            hmb_picks.append(
+                {
+                    "number": f"{ket:02d}",
+                    "weight": 0.30,
+                    "reason": f"Song thủ {ket:02d}-{lot:02d} (nghiêng con kết {ket:02d} tỷ lệ 60/40 · ma trận {wd_vi}).",
+                }
+            )
+            hmb_picks.append(
+                {
+                    "number": f"{lot:02d}",
+                    "weight": 0.20,
+                    "reason": f"Song thủ {ket:02d}-{lot:02d} (con lót 40% chống lộn theo Hoàng Minh Bắc).",
+                }
+            )
+            pair_count += 1
+        hmb_de2_i = max(bo_de_prev, key=lambda x: float(s_hmb[x]))
+        hmb_de2 = f"{hmb_de2_i:02d}"
+        hmb_de3 = f"{((prev_gdb_num // 10 + prev_gdb_num % 10) % 10)}{hmb_de2}"
+        hmb_surge = ("EVT_HEAD_TAIL_MUTE" in ev_map) or (hmb_f_day == 3)
+        hmb_base_pct = (0.024 if is_weekend else 0.036) * (1.28 if hmb_f_day == 3 else (1.12 if hmb_f_day == 2 else 1.0))
+        hmb_tag = f"HMB_KHUNG_N{hmb_f_day}" if hmb_f_day >= 2 else ("EVT_WEEKEND_REGIME" if is_weekend else ("EVT_HEAD_TAIL_MUTE" if "EVT_HEAD_TAIL_MUTE" in ev_map else "HMB_MA_TRAN"))
+        out["bot_yt_hoangminhbac"] = _finalize_yt_bot(
+            "bot_yt_hoangminhbac",
+            "hoang_minh_bac",
+            s_hmb,
+            hmb_picks,
+            hmb_de2,
+            hmb_de3,
+            hmb_base_pct,
+            hmb_surge,
+            hmb_tag,
+            extra_ctx={"lo_khung_3n_state": f"Số {hmb_f_num:02d} đang ở ngày {hmb_f_day}/3 (tỷ lệ vốn 1:3:6)"},
+            pace_idx=0,
+        )
+
+        # 13. bot_yt_nhatquang (@nhatquangxsmb6789: 4 hạng mục lê đôi / lê đơn / lê kết / quả đào · chia đều vốn)
+        s_nq = (
+            1.35 * (prev_cnt >= 2.0)
+            + 0.75 * mir_prev
+            + 0.65 * f_bd
+            + 0.55 * is_dbl
+            + 0.50 * f14
+            + 0.35 * gap_z
+            + 0.30 * st100
+        )
+        nq_order = [int(k) for k in np.argsort(s_nq)[::-1]]
+        nq_doi_a = next((k for k in nq_order if k != _mirror_num(k)), nq_order[0])
+        nq_doi_b = _mirror_num(nq_doi_a)
+        used_nq = {nq_doi_a, nq_doi_b}
+        nq_don = next(k for k in nq_order if k not in used_nq)
+        used_nq.add(nq_don)
+        nq_ket = next(k for k in nq_order if k not in used_nq)
+        used_nq.add(nq_ket)
+        nq_dao_cands = [x for x in bo_de_prev if x not in used_nq] or [k for k in nq_order if k not in used_nq]
+        nq_dao_lo = max(nq_dao_cands, key=lambda x: float(s_nq[x]))
+        nq_picks = [
+            {"number": f"{nq_doi_a:02d}", "weight": 0.20, "reason": f"Lê đôi ({nq_doi_a:02d}-{nq_doi_b:02d}) · chia đều vốn không bỏ hết trứng vào 1 giỏ."},
+            {"number": f"{nq_doi_b:02d}", "weight": 0.20, "reason": f"Lê đôi đảo ({nq_doi_a:02d}-{nq_doi_b:02d}) · cân bằng 2 chiều."},
+            {"number": f"{nq_don:02d}", "weight": 0.20, "reason": f"Lê đơn (bạch thủ {nq_don:02d}) · lọc nhịp 14 ngày & 2 nháy."},
+            {"number": f"{nq_ket:02d}", "weight": 0.20, "reason": f"Lê kết (chốt cuối {nq_ket:02d}) · đồng thuận cao nhất."},
+            {"number": f"{nq_dao_lo:02d}", "weight": 0.20, "reason": f"Quả đào lót Lô (bộ bóng dương từ G.ĐB {prev_gdb_num:02d})."},
+        ]
+        nq_de2_i = max(bo_de_prev, key=lambda x: float(s_nq[x]) + (0.6 if x % 11 == 0 else 0.0))
+        nq_de2 = f"{nq_de2_i:02d}"
+        nq_de3 = f"{int(BONG_DUONG[nq_de2_i // 10])}{nq_de2}"
+        nq_surge = ("EVT_MULTI_HIT_YESTERDAY" in ev_map) or is_month_boundary
+        nq_tag = "EVT_MONTH_BOUNDARY" if is_month_boundary else ("EVT_MULTI_HIT_YESTERDAY" if "EVT_MULTI_HIT_YESTERDAY" in ev_map else "NQ_4_HANG_MUC")
+        out["bot_yt_nhatquang"] = _finalize_yt_bot(
+            "bot_yt_nhatquang",
+            "nhat_quang",
+            s_nq,
+            nq_picks,
+            nq_de2,
+            nq_de3,
+            0.032 if not is_month_boundary else 0.026,
+            nq_surge,
+            nq_tag,
+            extra_ctx={"von_rule": "Chia đều 20% mỗi số (lê đôi, lê đơn, lê kết, đào)"},
+            pace_idx=1,
+        )
+
+        # 14. bot_yt_huynhduc (@SCHUYNHDUC1: Cầu 3T phễu 4 tầng + Lô khung 3N bọc lót + né cụm số xấu 49-53/13-31/29-92)
+        s_hd = (
+            1.15 * f_bd
+            + 0.70 * f_sum
+            + 0.65 * f_tch
+            + 0.75 * p_e4
+            + 0.50 * (h_mute >= 2.0)
+            + 0.35 * f30
+        )
+        for bname, num_s, sl in bridge_streaks[:4]:
+            s_hd[int(num_s)] += 0.90 + 0.15 * sl
+        # Penalize bad number cluster explicitly per @SCHUYNHDUC1 rule
+        for bad_n in _BAD_CLUSTER_HUYNHDUC:
+            s_hd[bad_n] -= 3.5
+        hd_order = [int(k) for k in np.argsort(s_hd)[::-1] if int(k) not in _BAD_CLUSTER_HUYNHDUC]
+        hd_f_num, hd_f_day = self._get_or_init_frame("sc_huynh_duc", hd_order[0], max_days=3)
+        used_hd = {hd_f_num}
+        hd_picks: list[dict[str, Any]] = [
+            {
+                "number": f"{hd_f_num:02d}",
+                "weight": 0.24 * (1.0 + 0.25 * (hd_f_day - 1)),
+                "reason": f"Lô khung 3N ngày {hd_f_day}/3 (bọc lót chống ngày cầu ảo theo SC Huỳnh Đức).",
+            }
+        ]
+        # Add 4 more picks strictly avoiding mirrors inside the same Xiên cross-arrow group & bad cluster
+        for cand in hd_order:
+            if len(hd_picks) >= 5:
+                break
+            if cand in used_hd or _mirror_num(cand) in used_hd:
+                continue
+            used_hd.add(cand)
+            role_txt = (
+                "Quả lê duy nhất (phễu 3T tầng cuối · né cụm 49-53/13-31/29-92)."
+                if len(hd_picks) == 1
+                else "Cầu 3T ghép Xiên mũi tên chéo (không ghép đảo cùng cặp)."
+            )
+            hd_picks.append({"number": f"{cand:02d}", "weight": 0.22 if len(hd_picks) == 1 else 0.17, "reason": role_txt})
+        hd_bo_safe = [x for x in bo_de_prev if x not in _BAD_CLUSTER_HUYNHDUC] or hd_order[:4]
+        hd_de2_i = max(hd_bo_safe, key=lambda x: float(s_hd[x]))
+        hd_de2 = f"{hd_de2_i:02d}"
+        hd_de3 = f"{(hd_de2_i // 10 + hd_de2_i % 10) % 10}{hd_de2}"
+        hd_surge = ("EVT_BRIDGE_STREAK_3D" in ev_map) or (hd_f_day == 3)
+        hd_tag = "EVT_BRIDGE_3T" if "EVT_BRIDGE_STREAK_3D" in ev_map else f"HD_KHUNG_N{hd_f_day}"
+        out["bot_yt_huynhduc"] = _finalize_yt_bot(
+            "bot_yt_huynhduc",
+            "sc_huynh_duc",
+            s_hd,
+            hd_picks,
+            hd_de2,
+            hd_de3,
+            0.036 if hd_surge else 0.03,
+            hd_surge,
+            hd_tag,
+            extra_ctx={
+                "lo_khung_3n_state": f"Số {hd_f_num:02d} ngày {hd_f_day}/3",
+                "avoid_bad_cluster": ["49", "53", "13", "31", "29", "92"],
+            },
+            pace_idx=2,
+        )
+
+        # 15. bot_yt_duybao (@DuyBao2905: Lô khung 3N + Lô kết tần suất 30 ngày đều + Đề bệt chạm đầu tuần & 2 cành)
+        # Sweet-spot 30-day frequency curve centered near ~0.32 (active steady rhythm, not extreme drought)
+        freq30_sweet = 1.0 - np.abs(f30 - 0.32) / 0.32
+        s_db = (
+            1.40 * np.clip(freq30_sweet, 0.0, 1.0)
+            + 0.70 * f14
+            + 0.55 * f_tch * (1.5 if wd_val <= 1 else 0.8)  # Bệt chạm đầu tuần Thứ 2 / Thứ 3
+            + 0.50 * f_sum
+            + 0.40 * st30
+            + 0.25 * (gap_d <= 6.0)
+        )
+        db_order = [int(k) for k in np.argsort(s_db)[::-1]]
+        db_f_num, db_f_day = self._get_or_init_frame("sc_duy_bao", db_order[0], max_days=3)
+        used_db = {db_f_num}
+        db_picks: list[dict[str, Any]] = [
+            {
+                "number": f"{db_f_num:02d}",
+                "weight": 0.24 * (1.0 + 0.2 * (db_f_day - 1)),
+                "reason": f"Lô khung 3N ngày {db_f_day}/3 (tần suất 30d={f30[db_f_num]*100:.0f}% · nhịp đều SC Duy Bảo).",
+            }
+        ]
+        for cand in db_order:
+            if len(db_picks) >= 5:
+                break
+            if cand in used_db:
+                continue
+            used_db.add(cand)
+            lbl = "Lô kết chủ lực" if len(db_picks) <= 2 else "Ghép Xiên 2 tần suất 30d"
+            db_picks.append(
+                {
+                    "number": f"{cand:02d}",
+                    "weight": 0.22 if len(db_picks) <= 2 else 0.16,
+                    "reason": f"{lbl} ({cand:02d} · TS 30 ngày {f30[cand]*100:.0f}%, 14d={f14[cand]*100:.0f}%).",
+                }
+            )
+        # Cầu Đề 2 cành: ghép hàng trăm (G.ĐB 3 càng trước) × hàng đơn vị G.ĐB trước (hoặc bệt chạm đầu tuần)
+        branch_h = int(top_de3_num[0])
+        branch_t = prev_gdb_num % 10
+        db_de2_cands = [branch_h * 10 + branch_t, branch_t * 10 + branch_h] + bo_de_prev[:4]
+        db_de2_i = max(db_de2_cands, key=lambda x: float(s_db[x]) + (0.8 if (wd_val <= 1 and f_tch[x] > 0.5) else 0.0))
+        db_de2 = f"{db_de2_i:02d}"
+        db_de3 = f"{(prev_gdb_num // 10 + branch_t) % 10}{db_de2}"
+        db_surge = ("EVT_HOT_STREAK" in ev_map) or (wd_val <= 1)
+        db_tag = "DB_BET_CHAM_DAU_TUAN" if wd_val <= 1 else ("EVT_HOT_STREAK" if "EVT_HOT_STREAK" in ev_map else f"DB_KHUNG_N{db_f_day}")
+        out["bot_yt_duybao"] = _finalize_yt_bot(
+            "bot_yt_duybao",
+            "sc_duy_bao",
+            s_db,
+            db_picks,
+            db_de2,
+            db_de3,
+            0.034 if db_surge else 0.03,
+            db_surge,
+            db_tag,
+            extra_ctx={"lo_khung_3n_state": f"Số {db_f_num:02d} ngày {db_f_day}/3", "cau_de_2_canh": f"{branch_h}x{branch_t}"},
+            pace_idx=3,
+        )
+
+        # 16. bot_yt_manhquan (@SCMANHQUAN: 2 con lô chính + 2 con phụ lộn đảo + 1 con lô rơi + Đề tịnh tiến chạm bóng dương)
+        s_mq = (
+            1.15 * ewma
+            + 0.85 * f_bd
+            + 0.70 * f_tch
+            + 0.65 * prev_cnt
+            + 0.50 * mir_prev
+            + 0.45 * is_dbl
+            + 0.30 * gap_z
+        )
+        mq_order = [int(k) for k in np.argsort(s_mq)[::-1]]
+        mq_picks: list[dict[str, Any]] = []
+        used_mq: set[int] = set()
+        # 2 chính + 2 lộn (4 numbers)
+        for cand in mq_order:
+            if len(mq_picks) >= 4:
+                break
+            mir = _mirror_num(cand)
+            if cand in used_mq or mir in used_mq or cand == mir:
+                continue
+            used_mq.update((cand, mir))
+            mq_picks.append(
+                {
+                    "number": f"{cand:02d}",
+                    "weight": 0.26,
+                    "reason": f"Lô chính chủ lực ({cand:02d} · lộn đảo {mir:02d} ghép xiên 3 theo SC Mạnh Quân).",
+                }
+            )
+            mq_picks.append(
+                {
+                    "number": f"{mir:02d}",
+                    "weight": 0.14,
+                    "reason": f"Lô phụ lộn đảo chống lộn cầu của con chính {cand:02d}.",
+                }
+            )
+        # + 1 con lô rơi chủ lực từ kỳ trước
+        roi_order = [int(k) for k in np.argsort(prev_cnt + 0.8 * prev_gdb + 0.5 * prev_g1)[::-1]]
+        mq_roi = next((k for k in roi_order if k not in used_mq), next(k for k in mq_order if k not in used_mq))
+        mq_picks.append(
+            {
+                "number": f"{mq_roi:02d}",
+                "weight": 0.20,
+                "reason": f"Mũi lô rơi chủ lực (kỳ trước nổ {int(round(prev_cnt[mq_roi]))} nháy · SC Mạnh Quân).",
+            }
+        )
+        # Đề tịnh tiến chạm bóng dương
+        tinh_tien_a = (int(BONG_DUONG[prev_gdb_num // 10]) + 1) % 10
+        tinh_tien_b = int(BONG_DUONG[prev_gdb_num % 10])
+        mq_de2_i = tinh_tien_a * 10 + tinh_tien_b
+        mq_de2 = f"{mq_de2_i:02d}"
+        mq_de3 = f"{int(BONG_DUONG[mq_de2_i % 10])}{mq_de2}"
+        mq_surge = ("EVT_GDB_DOUBLE" in ev_map) or bool(np.any(prev_cnt >= 2.0))
+        mq_tag = "EVT_GDB_DOUBLE" if "EVT_GDB_DOUBLE" in ev_map else "MQ_2CHINH_2LON_ROI"
+        out["bot_yt_manhquan"] = _finalize_yt_bot(
+            "bot_yt_manhquan",
+            "sc_manh_quan",
+            s_mq,
+            mq_picks,
+            mq_de2,
+            mq_de3,
+            0.036 if mq_surge else 0.03,
+            mq_surge,
+            mq_tag,
+            extra_ctx={"de_tinh_tien_bong_duong": mq_de2},
+            pace_idx=4,
+        )
+
+        # 17. bot_yt_thuyentruong68 (@THUYENTRUONGSO686SC: Chuyên 3 mũi lô — Lô rơi 2-3 nháy · Lô Bạc Nhớ E4 chính/lót · Lô cặp bổ sung)
+        s_tt = (
+            2.20 * (prev_cnt >= 3.0)
+            + 1.40 * (prev_cnt >= 2.0)
+            + 0.90 * prev_gdb
+            + 0.60 * prev_g1
+            + 1.60 * (p_e4 - EXACT_LOTO27_PRIOR) * 10.0
+            + 0.35 * f14
+            + 0.25 * gap_z
+        )
+        used_tt: set[int] = set()
+        tt_picks: list[dict[str, Any]] = []
+        # Mũi 1: Lô rơi từ số nổ >=2-3 nháy (hoặc G.ĐB/G.1)
+        roi_scores = 3.0 * prev_cnt + 1.5 * prev_gdb + 1.0 * prev_g1 + 0.1 * f7
+        tt_roi = int(np.argmax(roi_scores))
+        used_tt.add(tt_roi)
+        tt_picks.append(
+            {
+                "number": f"{tt_roi:02d}",
+                "weight": 0.25,
+                "reason": f"Mũi 1 Lô rơi (hôm qua nổ {int(round(prev_cnt[tt_roi]))} nháy · Thuyền Trưởng 68).",
+            }
+        )
+        # Mũi 2: Lô Bạc Nhớ (cặp chính/lót theo E4 transition)
+        bn_order = [int(k) for k in np.argsort(p_e4)[::-1] if int(k) not in used_tt]
+        bn_chinh = bn_order[0]
+        bn_lot = _mirror_num(bn_chinh) if _mirror_num(bn_chinh) not in used_tt and _mirror_num(bn_chinh) != bn_chinh else bn_order[1]
+        used_tt.update((bn_chinh, bn_lot))
+        tt_picks.append(
+            {
+                "number": f"{bn_chinh:02d}",
+                "weight": 0.24,
+                "reason": f"Mũi 2 Bạc Nhớ chính (P chuyển tiếp E4={p_e4[bn_chinh]*100:.1f}%).",
+            }
+        )
+        tt_picks.append(
+            {
+                "number": f"{bn_lot:02d}",
+                "weight": 0.17,
+                "reason": f"Mũi 2 Bạc Nhớ lót bảo vệ của {bn_chinh:02d}.",
+            }
+        )
+        # Mũi 3: Lô cặp bổ sung
+        cap_order = [int(k) for k in np.argsort(0.6 * f14 + 0.4 * gap_z)[::-1] if int(k) not in used_tt]
+        cap_a = next((k for k in cap_order if _mirror_num(k) not in used_tt and k != _mirror_num(k)), cap_order[0])
+        cap_b = _mirror_num(cap_a) if _mirror_num(cap_a) not in used_tt and _mirror_num(cap_a) != cap_a else next(k for k in cap_order if k != cap_a)
+        used_tt.update((cap_a, cap_b))
+        tt_picks.append({"number": f"{cap_a:02d}", "weight": 0.17, "reason": f"Mũi 3 Lô cặp bổ sung ({cap_a:02d}-{cap_b:02d})."})
+        tt_picks.append({"number": f"{cap_b:02d}", "weight": 0.17, "reason": f"Mũi 3 Lô cặp bổ sung ({cap_a:02d}-{cap_b:02d})."})
+
+        tt_de2 = f"{bn_chinh:02d}"
+        max_prev_nh = int(round(float(np.max(prev_cnt))))
+        tt_de3 = f"{(max_prev_nh + bn_chinh // 10) % 10}{tt_de2}"
+        tt_surge = ("EVT_MULTI_HIT_YESTERDAY" in ev_map) or (max_prev_nh >= 3)
+        tt_tag = "TT68_ROI_3NHAY" if max_prev_nh >= 3 else ("EVT_MULTI_HIT_YESTERDAY" if tt_surge else "TT68_3_MUI_LO")
+        out["bot_yt_thuyentruong68"] = _finalize_yt_bot(
+            "bot_yt_thuyentruong68",
+            "thuyen_truong_68",
+            s_tt,
+            tt_picks,
+            tt_de2,
+            tt_de3,
+            0.042 if max_prev_nh >= 3 else (0.035 if tt_surge else 0.03),
+            tt_surge,
+            tt_tag,
+            extra_ctx={"mui_1_roi": f"{tt_roi:02d}", "mui_2_bac_nho": [f"{bn_chinh:02d}", f"{bn_lot:02d}"]},
+            pace_idx=5,
+        )
+
+        # 18. bot_yt_kinhnghiem (@kinhnghiemsoicau-p7u: Cầu ghép vị trí ăn thông 3-4N + tần suất 30 ngày + Lô khung 2 ngày)
+        s_kn = (
+            1.10 * f30
+            + 0.70 * prev_g1
+            + 0.60 * prev_g7
+            + 0.55 * p_e4
+            + 0.35 * f14
+            + 0.25 * lag7
+        )
+        kn_br_map: dict[int, str] = {}
+        for bname, num_s, sl in bridge_streaks[:4]:
+            ki = int(num_s)
+            s_kn[ki] += 1.30 + 0.25 * sl
+            kn_br_map[ki] = f"Cầu ghép vị trí {bname} ăn thông {sl} kỳ + TS 30d={f30[ki]*100:.0f}%."
+        kn_order = [int(k) for k in np.argsort(s_kn)[::-1]]
+        kn_f_num, kn_f_day = self._get_or_init_frame("kinh_nghiem_soi_cau", kn_order[0], max_days=2)
+        kn_frame_w = 1.0 if kn_f_day == 1 else 2.5
+        used_kn = {kn_f_num}
+        kn_picks: list[dict[str, Any]] = [
+            {
+                "number": f"{kn_f_num:02d}",
+                "weight": 0.20 * kn_frame_w,
+                "reason": f"Lô khung 2N ngày {kn_f_day}/2 tỷ lệ 1:2.5 (TS 30 ngày={f30[kn_f_num]*100:.0f}% · Kinh Nghiệm Soi Cầu).",
+            }
+        ]
+        for cand in kn_order:
+            if len(kn_picks) >= 5:
+                break
+            if cand in used_kn:
+                continue
+            used_kn.add(cand)
+            r_txt = kn_br_map.get(cand, f"Cầu vị trí G.1/G.7 đối chiếu tần suất 30 ngày ({f30[cand]*100:.0f}%).")
+            kn_picks.append({"number": f"{cand:02d}", "weight": 0.22 if cand in kn_br_map else 0.18, "reason": r_txt})
+        kn_de2 = f"{int(kn_order[0]):02d}"
+        kn_de3 = f"{top_de3_num[0]}{kn_de2}"
+        kn_surge = ("EVT_BRIDGE_STREAK_3D" in ev_map) or (kn_f_day == 2)
+        kn_tag = "EVT_BRIDGE_STREAK_3D" if "EVT_BRIDGE_STREAK_3D" in ev_map else f"KN_KHUNG2N_D{kn_f_day}"
+        out["bot_yt_kinhnghiem"] = _finalize_yt_bot(
+            "bot_yt_kinhnghiem",
+            "kinh_nghiem_soi_cau",
+            s_kn,
+            kn_picks,
+            kn_de2,
+            kn_de3,
+            0.038 if kn_f_day == 2 else (0.035 if "EVT_BRIDGE_STREAK_3D" in ev_map else 0.03),
+            kn_surge,
+            kn_tag,
+            extra_ctx={"lo_khung_2n_state": f"Số {kn_f_num:02d} đang ở ngày {kn_f_day}/2 (tỷ lệ 1:2.5)"},
+            pace_idx=6,
+        )
+
         return out
 
 
@@ -956,7 +1640,7 @@ def synthesize_consensus_board(
     )
     nums_str = ", ".join(f"{int(i):02d}" for i in top5_idx)
     board["summary_note"] = (
-        f"Bảng tổng hợp đồng thuận 11 AI Bot (trọng số theo NAV & số Bot trùng). "
+        f"Bảng tổng hợp đồng thuận {len(AGENT_CATALOG)} AI Bot (trọng số theo NAV & số Bot trùng). "
         f"5 số đồng thuận nhất: {nums_str} · Đề đồng thuận: {top_de2} (3C {top_de3})."
     )
     return board

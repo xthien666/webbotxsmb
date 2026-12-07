@@ -733,6 +733,26 @@ def cmd_arena_serve(args: argparse.Namespace) -> None:
     uvicorn.run("src.api.app:app", host=args.host, port=int(args.port), reload=bool(args.reload))
 
 
+def cmd_youtube_crawl(args: argparse.Namespace) -> None:
+    import subprocess
+
+    root = Path(args.root).resolve()
+    script = root / "scripts" / "youtube" / "crawl_and_clean_7channels.py"
+    cmd = [
+        sys.executable,
+        str(script),
+        "--months",
+        str(int(args.months)),
+        "--max-videos",
+        str(int(args.max_videos)),
+        "--delay",
+        str(float(args.delay)),
+    ]
+    if args.channels:
+        cmd.extend(["--channels", str(args.channels)])
+    subprocess.run(cmd, check=False)
+
+
 def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -820,7 +840,7 @@ def main() -> None:
     pas.add_argument("--llm-commentary", action="store_true")
     pas.set_defaults(func=cmd_arena_seed)
 
-    pac = sub.add_parser("arena-commit", help="Generate & SHA-256 lock all 11 Arena Bots' allocations before 18:30")
+    pac = sub.add_parser("arena-commit", help="Generate & SHA-256 lock all 18 Arena Bots' allocations (incl. 7 YouTube Hybrid RAG) before 18:30")
     pac.add_argument("--for-date", default=None)
     pac.add_argument("--no-external", action="store_true")
     pac.set_defaults(func=cmd_arena_commit)
@@ -834,6 +854,13 @@ def main() -> None:
     pasv.add_argument("--port", type=int, default=8000)
     pasv.add_argument("--reload", action="store_true")
     pasv.set_defaults(func=cmd_arena_serve)
+
+    pyc = sub.add_parser("youtube-crawl", help="Crawl & clean Vietnamese transcripts from the 7 YouTube XSMB persona channels")
+    pyc.add_argument("--months", type=int, default=3)
+    pyc.add_argument("--max-videos", type=int, default=120)
+    pyc.add_argument("--delay", type=float, default=1.0)
+    pyc.add_argument("--channels", default="", help="Optional comma-separated channel_keys to crawl")
+    pyc.set_defaults(func=cmd_youtube_crawl)
 
     args = parser.parse_args()
     args.func(args)

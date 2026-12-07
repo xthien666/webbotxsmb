@@ -1,4 +1,4 @@
-"""Unit tests for causal 8 in-data events and 11 Arena Bots."""
+"""Unit tests for causal 8 in-data events and 18 Arena Bots (11 Core + 7 YouTube Hybrid)."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from src.arena.events_detector import detect_indata_events_for_day, find_causal_
 from src.arena.rule_dsl import get_cached_full_panel
 
 
-def test_11_agents_produce_valid_probs_and_causal_events() -> None:
+def test_18_agents_produce_valid_probs_and_causal_events() -> None:
     root = Path(__file__).resolve().parents[1]
     panel = get_cached_full_panel(root)
     X = panel["X"]
@@ -28,7 +28,7 @@ def test_11_agents_produce_valid_probs_and_causal_events() -> None:
     events = detect_indata_events_for_day(X[idx], feat_idx, meta.iloc[idx], idx, bridge_streak_numbers=streaks)
     assert isinstance(events, list)
 
-    council = ArenaBotCouncil(initial_cb=10_000_000.0)
+    council = ArenaBotCouncil(initial_cb=10_000_000.0, root=root)
     council.warmup(X, panel["lo2_any"], panel["lo2_count"], panel["de3_onehot"], meta, idx)
     bankrolls = {a.agent_id: 10_000_000.0 for a in AGENT_CATALOG}
     statuses = {a.agent_id: "ACTIVE" for a in AGENT_CATALOG}
@@ -36,7 +36,11 @@ def test_11_agents_produce_valid_probs_and_causal_events() -> None:
     decs = council.decide_all_bots(
         X[idx], feat_idx, meta.iloc[idx], idx, bankrolls, statuses, events, streaks, include_live_llm_bot=False
     )
-    assert len(decs) == 11
+    assert len(AGENT_CATALOG) == 18
+    assert len(decs) == 18
+    yt_ids = [a.agent_id for a in AGENT_CATALOG if a.agent_id.startswith("bot_yt_")]
+    assert len(yt_ids) == 7
+
     for am in AGENT_CATALOG:
         p = decs[am.agent_id]["probs_loto27"]
         assert p.shape == (100,)
@@ -46,6 +50,11 @@ def test_11_agents_produce_valid_probs_and_causal_events() -> None:
         assert sum(a["alloc_cb"] for a in decs[am.agent_id]["allocations"]) >= 81_000.0
         assert len(decs[am.agent_id]["de2_pick"]) == 2
         assert len(decs[am.agent_id]["de3_pick"]) == 3
+        assert decs[am.agent_id]["de3_pick"].endswith(decs[am.agent_id]["de2_pick"])
+
+    # Verify @SCHUYNHDUC1 Layer-1 rule avoids bad cluster {49, 53, 13, 31, 29, 92}
+    hd_nums = {a["number_str"] for a in decs["bot_yt_huynhduc"]["allocations"]}
+    assert hd_nums.isdisjoint({"49", "53", "13", "31", "29", "92"})
 
     # Verify negative-credit borrowing & loss-chasing scales UP stakes across all 3 separate wallets
     debt_bankrolls = {a.agent_id: -5_000_000.0 for a in AGENT_CATALOG}

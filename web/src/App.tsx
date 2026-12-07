@@ -297,7 +297,8 @@ export default function App() {
   const [predBoards, setPredBoards] = useState<any>(null);
   const [selectedPredBotId, setSelectedPredBotId] = useState<string>("consensus_top_ai");
   const [predViewMode, setPredViewMode] = useState<"single" | "compare">("single");
-  const [comparePreset, setComparePreset] = useState<"top4" | "top6" | "all11">("top4");
+  const [comparePreset, setComparePreset] = useState<"top4" | "yt7" | "top6" | "all">("top4");
+  const [botGroupFilter, setBotGroupFilter] = useState<"all" | "youtube" | "core">("all");
 
   const [lbTarget, setLbTarget] = useState<TargetKind>("lo2_nhay");
   const [leaderboard, setLeaderboard] = useState<any>(null);
@@ -503,7 +504,15 @@ export default function App() {
     }
   }
 
-  const topChartAgents = (leaderboard?.agents || []).slice(0, 7);
+  const totalBotsCount = leaderboard?.agents?.length || health?.total_bots || 18;
+  const filterByGroup = (items: any[]) =>
+    botGroupFilter === "youtube"
+      ? items.filter((b) => String(b.agent_id || "").startsWith("bot_yt_"))
+      : botGroupFilter === "core"
+      ? items.filter((b) => !String(b.agent_id || "").startsWith("bot_yt_"))
+      : items;
+
+  const topChartAgents = filterByGroup(leaderboard?.agents || []).slice(0, 7);
 
   // Derived active predicted board for Tab 1 switcher
   const allPredList: any[] = predBoards
@@ -517,6 +526,8 @@ export default function App() {
   const compareBoardsList: any[] =
     comparePreset === "top4"
       ? allPredList.slice(0, 4)
+      : comparePreset === "yt7"
+      ? allPredList.filter((b) => b.agent_id === "consensus_top_ai" || String(b.agent_id).startsWith("bot_yt_"))
       : comparePreset === "top6"
       ? allPredList.slice(0, 7)
       : allPredList;
@@ -538,7 +549,7 @@ export default function App() {
               1. Kết Quả &amp; Bảng Dự Đoán
             </button>
             <button className={`nav-btn ${tab === "leaderboard" ? "active" : ""}`} onClick={() => setTab("leaderboard")}>
-              2. Xếp Hạng 11 AI &amp; Biểu Đồ
+              2. Xếp Hạng {totalBotsCount} AI &amp; Biểu Đồ
             </button>
             <button className={`nav-btn ${tab === "lab" ? "active" : ""}`} onClick={() => setTab("lab")}>
               3. Backtest 21 Năm
@@ -558,6 +569,11 @@ export default function App() {
           <span className="num">
             Chế độ: <b>{health?.visibility_mode || "LIVE_PREVIEW"}</b> · LLM:{" "}
             <b>{health?.llm_configured ? `${health.llm_primary_model} / ${health.llm_lite_model}` : "Local Fallback"}</b>
+            {health?.youtube_corpus_records ? (
+              <>
+                {" "}· Kho YouTube RAG: <b>{health.youtube_corpus_records} mẫu thật</b>
+              </>
+            ) : null}
           </span>
         </div>
       </div>
@@ -724,12 +740,13 @@ export default function App() {
                       <>
                         {/* Multi-board side-by-side comparison mode */}
                         <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 10 }}>
-                          <div style={{ display: "flex", gap: 4 }}>
+                          <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
                             {(
                               [
                                 ["top4", "Hội đồng + Top 3 (4 bảng)"],
+                                ["yt7", "Hội đồng + 7 Bot YouTube (8 bảng)"],
                                 ["top6", "Hội đồng + Top 6 (7 bảng)"],
-                                ["all11", `Tất cả (${allPredList.length} bảng)`],
+                                ["all", `Tất cả (${allPredList.length} bảng)`],
                               ] as const
                             ).map(([k, lbl]) => (
                               <button
@@ -857,13 +874,30 @@ export default function App() {
                     <div className="card-head">
                       <div>
                         <h2 className="card-title">
-                          Hôm nay 11 AI Bot chọn số gì ({todayData.draw_date}) — Tách riêng 3 mục Lô / Đề / 3 càng
+                          Hôm nay {totalBotsCount} AI Bot chọn số gì ({todayData.draw_date}) — Tách riêng 3 mục Lô / Đề / 3 càng
                         </h2>
                         <div style={{ fontSize: 11.5, color: "#64748b", marginTop: 2 }}>
                           Bấm tên Bot để xem chi tiết cách đánh &amp; lịch sử, bấm số để tra cứu Chatbot.
                         </div>
                       </div>
-                      <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 4, alignItems: "center" }}>
+                        {(
+                          [
+                            ["all", `Tất cả (${totalBotsCount})`],
+                            ["youtube", "7 Bot YouTube Hybrid"],
+                            ["core", "11 Bot Cơ Bản"],
+                          ] as const
+                        ).map(([gk, glbl]) => (
+                          <button
+                            key={gk}
+                            type="button"
+                            className={`btn btn-sm ${botGroupFilter === gk ? "btn-primary" : ""}`}
+                            onClick={() => setBotGroupFilter(gk)}
+                          >
+                            {glbl}
+                          </button>
+                        ))}
+                        <span style={{ color: "#cbd5e1", margin: "0 2px" }}>|</span>
                         {TARGET_TABS.map(([k, lbl]) => (
                           <button
                             key={k}
@@ -907,7 +941,7 @@ export default function App() {
                             </tr>
                           </thead>
                           <tbody>
-                            {(todayData.bots || []).map((b: any) => {
+                            {filterByGroup(todayData.bots || []).map((b: any) => {
                               const activeList: any[] =
                                 todayTarget === "lo2_nhay"
                                   ? b.lo2_picks || []
@@ -915,6 +949,7 @@ export default function App() {
                                   ? b.de2_picks || []
                                   : b.de3_picks || [];
                               const isInDebt = Number(b.ending_cb) < 0;
+                              const isYtBot = String(b.agent_id || "").startsWith("bot_yt_");
                               return (
                                 <tr
                                   key={b.agent_id}
@@ -934,7 +969,8 @@ export default function App() {
                                       }}
                                     >
                                       {b.display_name}
-                                    </button>
+                                    </button>{" "}
+                                    {isYtBot && <span className="badge badge-blue">YT RAG</span>}
                                     <div style={{ fontSize: 11, color: "#64748b" }}>
                                       {b.category} · <span style={{ color: "#1d4ed8" }}>Xem chi tiết →</span>
                                     </div>
@@ -1018,12 +1054,29 @@ export default function App() {
               <section className="card">
                 <div className="card-head">
                   <div>
-                    <h2 className="card-title">Bảng Xếp Hạng 11 AI Bot — Vốn khởi điểm 10.000.000 cb</h2>
+                    <h2 className="card-title">Bảng Xếp Hạng {totalBotsCount} AI Bot — Vốn khởi điểm 10.000.000 cb</h2>
                     <div style={{ fontSize: 11.5, color: "#64748b", marginTop: 2 }}>
                       Bấm vào bất kỳ Bot AI nào bên dưới để xem <b>hôm nay đánh gì, đánh ra sao</b>, bảng dự đoán 27 giải &amp; lịch sử 15 kỳ gần nhất.
                     </div>
                   </div>
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 4, alignItems: "center" }}>
+                    {(
+                      [
+                        ["all", `Tất cả (${totalBotsCount})`],
+                        ["youtube", "7 Bot YouTube Hybrid"],
+                        ["core", "11 Bot Cơ Bản"],
+                      ] as const
+                    ).map(([gk, glbl]) => (
+                      <button
+                        key={gk}
+                        type="button"
+                        className={`btn btn-sm ${botGroupFilter === gk ? "btn-primary" : ""}`}
+                        onClick={() => setBotGroupFilter(gk)}
+                      >
+                        {glbl}
+                      </button>
+                    ))}
+                    <span style={{ color: "#cbd5e1", margin: "0 2px" }}>|</span>
                     {TARGET_TABS.map(([k, lbl]) => (
                       <button
                         key={k}
@@ -1050,7 +1103,7 @@ export default function App() {
                       </tr>
                     </thead>
                     <tbody>
-                      {(leaderboard?.agents || []).map((a: any) => (
+                      {filterByGroup(leaderboard?.agents || []).map((a: any) => (
                         <tr
                           key={a.agent_id}
                           className="clickable-row"
@@ -1069,7 +1122,10 @@ export default function App() {
                               }}
                             >
                               {a.display_name}
-                            </button>
+                            </button>{" "}
+                            {String(a.agent_id || "").startsWith("bot_yt_") && (
+                              <span className="badge badge-blue">YT RAG</span>
+                            )}
                             <div style={{ fontSize: 11, color: "#64748b" }}>
                               {lbTarget === "lo2_nhay"
                                 ? a.sizing_rule
@@ -1469,7 +1525,7 @@ export default function App() {
                 )}
               </div>
             ))}
-            {chatBusy && <div className="chat-msg bot">Đang đối chiếu dữ liệu 11 Bot &amp; Trọng tài v3...</div>}
+            {chatBusy && <div className="chat-msg bot">Đang đối chiếu dữ liệu {totalBotsCount} Bot &amp; Trọng tài v3...</div>}
           </div>
 
           <div className="chat-chips">

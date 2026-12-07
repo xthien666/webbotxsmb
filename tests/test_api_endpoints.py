@@ -6,12 +6,15 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from src.api.app import create_app
+from src.arena.agents import AGENT_CATALOG
 from src.arena.engine import commit_next_draw, seed_historical_arena
 
 
 def test_all_arena_api_endpoints(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("GEMINI_API_KEY", "")
     root = Path(__file__).resolve().parents[1]
+    n_bots = len(AGENT_CATALOG)
+    assert n_bots == 18
     db_file = tmp_path / "api_arena.db"
     seed_historical_arena(root, n_days=30, db_path=db_file, use_llm_commentary=False)
     c_res = commit_next_draw(root, fetch_external=False, db_path=db_file)
@@ -21,7 +24,12 @@ def test_all_arena_api_endpoints(tmp_path: Path, monkeypatch) -> None:
     client = TestClient(app_live)
 
     r_h = client.get("/api/v1/health")
-    assert r_h.status_code == 200 and r_h.json()["visibility_mode"] == "LIVE_PREVIEW"
+    assert r_h.status_code == 200
+    h_json = r_h.json()
+    assert h_json["visibility_mode"] == "LIVE_PREVIEW"
+    assert h_json["total_bots"] == n_bots
+    assert h_json["youtube_bots_count"] == 7
+    assert h_json["youtube_corpus_records"] >= 14
 
     r_res = client.get("/api/v1/results/latest")
     assert r_res.status_code == 200
@@ -29,7 +37,7 @@ def test_all_arena_api_endpoints(tmp_path: Path, monkeypatch) -> None:
     assert len(r_res.json()["heads_table"]) == 10
 
     r_lb = client.get("/api/v1/arena/leaderboard?target=lo2_nhay")
-    assert r_lb.status_code == 200 and len(r_lb.json()["agents"]) == 11
+    assert r_lb.status_code == 200 and len(r_lb.json()["agents"]) == n_bots
 
     r_eq = client.get("/api/v1/arena/equity-curve?days=30")
     assert r_eq.status_code == 200 and len(r_eq.json()["series"]) >= 10
@@ -37,14 +45,14 @@ def test_all_arena_api_endpoints(tmp_path: Path, monkeypatch) -> None:
     r_td = client.get("/api/v1/arena/today")
     assert r_td.status_code == 200
     assert r_td.json()["commitment"]["picks_hidden"] is False
-    assert len(r_td.json()["bots"]) == 11
+    assert len(r_td.json()["bots"]) == n_bots
 
-    # Predicted 27-prize boards for next draw (Consensus + 11 individual bots)
+    # Predicted 27-prize boards for next draw (Consensus + 18 individual bots)
     r_pb = client.get("/api/v1/arena/predicted-boards")
     assert r_pb.status_code == 200
     pb_data = r_pb.json()
     assert pb_data["consensus_board"] is not None
-    assert len(pb_data["boards"]) == 11
+    assert len(pb_data["boards"]) == n_bots
     seen_gdbs = set()
     for b in pb_data["boards"]:
         pr = b["prizes"]
@@ -96,6 +104,8 @@ def test_all_arena_api_endpoints(tmp_path: Path, monkeypatch) -> None:
     assert len(bd3["recent_history"]) >= 5 and len(bd3["recent_history"][0]["picks"]) == 1
 
     assert client.get("/api/v1/arena/bot/nonexistent_bot").status_code == 404
+    r_yt_bot = client.get("/api/v1/arena/bot/bot_yt_hoangminhbac?target=lo2_nhay&history_days=10")
+    assert r_yt_bot.status_code == 200 and r_yt_bot.json()["profile"]["agent_id"] == "bot_yt_hoangminhbac"
 
     r_lk = client.get("/api/v1/arena/number-lookup/27")
     assert r_lk.status_code == 200 and r_lk.json()["matches_2d"][0]["number"] == "27"

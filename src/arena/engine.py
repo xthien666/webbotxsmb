@@ -168,7 +168,7 @@ def seed_historical_arena(
     mult_de2 = ARENA_DE2_WIN_PER_UNIT_CB / ARENA_DE2_UNIT_CB   # 95.0 (1.000 cb ăn 95.000 cb)
     mult_de3 = ARENA_DE3_WIN_PER_UNIT_CB / ARENA_DE3_UNIT_CB   # 900.0 (1.000 cb ăn 900.000 cb)
 
-    council = ArenaBotCouncil(initial_cb=initial_cb, payout_spec_lo2=payout_lo2)
+    council = ArenaBotCouncil(initial_cb=initial_cb, payout_spec_lo2=payout_lo2, root=root)
     council.warmup(X, lo2_any, lo2_count, de3_onehot, meta, start_idx)
 
     # Active referee Fixed-Share EG across all 10 deterministic bots + E0
@@ -708,7 +708,7 @@ def commit_next_draw(
     de2_streaks = _fetch_loss_streaks(conn, "de2", agent_ids)
     de3_streaks = _fetch_loss_streaks(conn, "de3", agent_ids)
 
-    council = ArenaBotCouncil(initial_cb=initial_cb)
+    council = ArenaBotCouncil(initial_cb=initial_cb, root=root)
     council.warmup(X_ext, y_loto_any, t_dict["lo2_count"], t_dict["de3_onehot"], meta_ext, next_idx)
     router = GeminiRouter(root)
     decisions = council.decide_all_bots(

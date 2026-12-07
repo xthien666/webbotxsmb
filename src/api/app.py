@@ -1,4 +1,4 @@
-"""FastAPI REST Backend for XSMB Results Board, 11-Bot Randomness Arena, Commit-Reveal, Rule Lab & Agent Chatbot."""
+"""FastAPI REST Backend for XSMB Results Board, 18-Bot Randomness Arena (11 Core + 7 YouTube Hybrid RAG), Commit-Reveal, Rule Lab & Agent Chatbot."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from src.arena.agents import AGENT_CATALOG
 from src.arena.chatbot import handle_chat_message, tool_lookup_number_picks
 from src.arena.commit_reveal import format_public_commitment, get_visibility_mode
 from src.arena.db import (
@@ -32,6 +33,7 @@ from src.arena.rule_dsl import (
     run_rule_backtest,
     translate_vietnamese_to_rule,
 )
+from src.arena.youtube_rag import get_youtube_corpus_stats
 from src.data.schema import PRIZE_COLS, WEEKDAY_TO_STATION, WEEKDAY_VI
 
 
@@ -92,8 +94,8 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
 
     app = FastAPI(
         title="XSMB AI Randomness Arena API",
-        version="5.1.0",
-        description="Minimalist XSMB results board + 11-Bot Randomness Arena (cb) + SHA-256 Commit-Reveal + 21y Rule Lab + Quant Agent Chatbot",
+        version="5.5.0",
+        description="Minimalist XSMB results board + 18-Bot Randomness Arena (11 Core + 7 YouTube Hybrid RAG) + SHA-256 Commit-Reveal + 21y Rule Lab + Quant Agent Chatbot",
     )
     app.add_middleware(
         CORSMiddleware,
@@ -116,10 +118,15 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
         panel = get_cached_full_panel(project_root)
         draws = panel["draws"]
         router = GeminiRouter(project_root)
+        yt_stats = get_youtube_corpus_stats(project_root)
         return {
             "status": "ok",
             "total_draws_21y": int(len(draws)),
             "latest_draw_date": str(draws["draw_date"].iloc[-1]),
+            "total_bots": len(AGENT_CATALOG),
+            "youtube_bots_count": sum(1 for a in AGENT_CATALOG if a.agent_id.startswith("bot_yt_")),
+            "youtube_corpus_records": yt_stats["total_records"],
+            "youtube_corpus": yt_stats["channels"],
             "visibility_mode": _vis_mode(),
             "llm_configured": router.is_configured(),
             "llm_primary_model": router.primary_model,

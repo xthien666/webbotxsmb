@@ -1,7 +1,7 @@
 # Báo cáo QA Dữ liệu XSMB (Pha 0)
 
-- **Phạm vi ngày:** `2005-01-01` → `2026-12-01`
-- **Tổng số kỳ quay hợp lệ:** `7,905`
+- **Phạm vi ngày:** `2005-01-01` → `2026-12-06`
+- **Tổng số kỳ quay hợp lệ:** `7,910`
 - **Tổng số ngày không quay (Tết / COVID / ngoại lệ):** `100` ngày (chia thành `23` đợt)
 - **Lỗi định dạng 27 giải:** `0` cột lỗi
 - **Sai lệch đài quay theo thứ:** `0` kỳ
@@ -9,11 +9,11 @@
 
 ## Phân bố giai đoạn (Regime)
 - `mechanical_pre2017`: **4,345** kỳ
-- `pneumatic_2017plus`: **3,560** kỳ
+- `pneumatic_2017plus`: **3,565** kỳ
 
 ## Đối chiếu đa nguồn (ketqua.net / minhngoc / github)
 - `exact_3way`: **7,563** kỳ
-- `exact_2way`: **275** kỳ
+- `exact_2way`: **280** kỳ
 - `mismatch`: **67** kỳ
 
 ## Các đợt nghỉ dài >= 3 ngày (Tết Âm lịch / COVID-19)
