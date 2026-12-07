@@ -22,6 +22,8 @@ from src.arena.agents import (
     ARENA_LO2_POINT_CB,
     ARENA_LO2_WIN_PER_POINT_CB,
     ArenaBotCouncil,
+    compute_de2_stake,
+    compute_de3_stake,
     synthesize_consensus_board,
     synthesize_predicted_27_board,
 )
@@ -58,15 +60,14 @@ def _classify_referee_label(
     paired_p: float,
     delta_ll_30d: float,
     total_bets: int,
+    ending_cb: float = 10_000_000.0,
 ) -> str:
-    if status == "BANKRUPT":
-        return "Đã cháy tài khoản (BANKRUPT)"
+    if status == "DEBT" or ending_cb < 0.0:
+        return f"Đang vay âm ({ending_cb:,.0f} cb)"
     if agent_id == "bot_e0_random":
         return "Chuẩn đối chiếu (E0 Tier-WOR)"
-    if agent_id == "bot_v4_kelly" and (total_bets < 120 and abs(cumulative_roi) < 0.03):
-        return "Bảo toàn vốn (EV ≤ 0)"
     if total_bets == 0:
-        return "Chờ phiên live đầu tiên"
+        return "Chờ phiên đầu tiên"
     if paired_p < 0.05 and delta_ll_30d < 0:
         return f"Có tín hiệu thống kê (p={paired_p:.3f})"
     if cumulative_roi > 0.0:
@@ -74,6 +75,25 @@ def _classify_referee_label(
     if delta_ll_30d > 0.0005:
         return "Kém hơn chọn ngẫu nhiên"
     return "Ngang ngẫu nhiên (Không lợi thế)"
+
+
+def _fetch_loss_streaks(conn: Any, target_kind: str, agent_ids: list[str]) -> dict[str, int]:
+    """Compute trailing consecutive loss days strictly for `target_kind` from daily_portfolio."""
+    streaks: dict[str, int] = {}
+    for aid in agent_ids:
+        rows = conn.execute(
+            "SELECT daily_pnl_cb FROM daily_portfolio WHERE agent_id = ? AND target_kind = ? ORDER BY draw_date DESC LIMIT 200",
+            (aid, target_kind),
+        ).fetchall()
+        cnt = 0
+        for r in rows:
+            pnl = float(r["daily_pnl_cb"] or 0.0)
+            if pnl < 0.0:
+                cnt += 1
+            elif pnl > 0.0:
+                break
+        streaks[aid] = cnt
+    return streaks
 
 
 def _event_vs_normal_pvalue(ev_hits: int, ev_trials: int, norm_hits: int, norm_trials: int) -> float:
@@ -161,13 +181,16 @@ def seed_historical_arena(
     statuses = {aid: "ACTIVE" for aid in agent_ids}
     bankrupt_dates: dict[str, str | None] = {aid: None for aid in agent_ids}
 
-    # Secondary de2 and de3 bankrolls
+    # Separate independent wallets & loss streaks across all 3 targets (lo2_nhay / de2 / de3)
+    lo2_streaks = {aid: 0 for aid in agent_ids}
     de2_cb = {aid: float(initial_cb) for aid in agent_ids}
     de2_peak = {aid: float(initial_cb) for aid in agent_ids}
     de2_dd = {aid: 0.0 for aid in agent_ids}
+    de2_streaks = {aid: 0 for aid in agent_ids}
     de3_cb = {aid: float(initial_cb) for aid in agent_ids}
     de3_peak = {aid: float(initial_cb) for aid in agent_ids}
     de3_dd = {aid: 0.0 for aid in agent_ids}
+    de3_streaks = {aid: 0 for aid in agent_ids}
 
     # Rolling histories for v3 referee metrics
     ll_hist: dict[str, list[float]] = {aid: [] for aid in agent_ids}
@@ -203,6 +226,7 @@ def seed_historical_arena(
             events=events_t,
             bridge_streaks=streaks,
             include_live_llm_bot=False,
+            lo2_loss_streaks=lo2_streaks,
         )
 
         # Store events (keep last 90 days in DB to keep SQLite snappy, plus always latest)
@@ -324,80 +348,83 @@ def seed_historical_arena(
             if aid == "bot_martingale" and day_trials > 0:
                 mart_pnl = day_pnl
 
-            bankrolls[aid] = max(0.0, bankrolls[aid] + day_pnl)
+            # Lô 2 số wallet: NEVER clamps to 0 — allows negative credit borrowing & chases losses
+            bankrolls[aid] = bankrolls[aid] + day_pnl
+            if day_pnl < 0.0:
+                lo2_streaks[aid] += 1
+            elif day_pnl > 0.0:
+                lo2_streaks[aid] = 0
             if bankrolls[aid] > peaks[aid]:
                 peaks[aid] = bankrolls[aid]
-            dd = (peaks[aid] - bankrolls[aid]) / max(peaks[aid], 1e-9)
+            dd = (peaks[aid] - bankrolls[aid]) / max(peaks[aid], initial_cb, 1e-9)
             if dd > max_dds[aid]:
                 max_dds[aid] = dd
-            if statuses[aid] == "ACTIVE" and bankrolls[aid] < ARENA_LO2_POINT_CB:
-                statuses[aid] = "BANKRUPT"
-                bankrolls[aid] = 0.0
-                max_dds[aid] = 1.0
-                bankrupt_dates[aid] = d_str
-
-            # Separate de2 (00-99, 1.000 cb ăn 95.000 cb) & de3 (000-999, 1.000 cb ăn 900.000 cb) portfolios
-            if aid != "bot_event_llm":
-                de2_num = int(dec["de2_pick"])
-                de2_hit = int(y_de2_t[de2_num] > 0.5)
-                de2_raw = min(de2_cb[aid], initial_cb * 0.01) if de2_cb[aid] >= ARENA_DE2_UNIT_CB else 0.0
-                de2_stake = float(int(de2_raw // ARENA_DE2_UNIT_CB) * ARENA_DE2_UNIT_CB)
-                de2_gross = de2_stake * de2_hit * mult_de2
-                de2_pnl = de2_gross - de2_stake
-                de2_cb[aid] = max(0.0, de2_cb[aid] + de2_pnl)
-                de2_peak[aid] = max(de2_peak[aid], de2_cb[aid])
-                de2_dd[aid] = max(de2_dd[aid], (de2_peak[aid] - de2_cb[aid]) / max(de2_peak[aid], 1e-9))
-                if de2_stake > 0:
-                    de2_hits_hist[aid].append(de2_hit)
-                    if t >= n_total - 60:
-                        alloc_rows.append(
-                            (
-                                d_str,
-                                aid,
-                                "de2",
-                                dec["de2_pick"],
-                                round(de2_stake, 0),
-                                de2_hit,
-                                round(de2_gross, 0),
-                                round(de2_pnl, 0),
-                                0.01,
-                                int(dec["is_event_surge"]),
-                                str(dec["event_tags"]),
-                                f"Bạch thủ Đề 2 số (2 số cuối G.ĐB, 1.000 ăn 95.000 cb) theo trường phái {AGENT_CATALOG[idx_a].category}.",
-                            )
-                        )
-
-                de3_num = int(dec["de3_pick"])
-                de3_hit = int(y_de3_t[de3_num] > 0.5)
-                de3_raw = min(de3_cb[aid], initial_cb * 0.005) if de3_cb[aid] >= ARENA_DE3_UNIT_CB else 0.0
-                de3_stake = float(int(de3_raw // ARENA_DE3_UNIT_CB) * ARENA_DE3_UNIT_CB)
-                de3_gross = de3_stake * de3_hit * mult_de3
-                de3_pnl = de3_gross - de3_stake
-                de3_cb[aid] = max(0.0, de3_cb[aid] + de3_pnl)
-                de3_peak[aid] = max(de3_peak[aid], de3_cb[aid])
-                de3_dd[aid] = max(de3_dd[aid], (de3_peak[aid] - de3_cb[aid]) / max(de3_peak[aid], 1e-9))
-                if de3_stake > 0:
-                    de3_hits_hist[aid].append(de3_hit)
-                    if t >= n_total - 60:
-                        alloc_rows.append(
-                            (
-                                d_str,
-                                aid,
-                                "de3",
-                                dec["de3_pick"],
-                                round(de3_stake, 0),
-                                de3_hit,
-                                round(de3_gross, 0),
-                                round(de3_pnl, 0),
-                                0.001,
-                                int(dec["is_event_surge"]),
-                                str(dec["event_tags"]),
-                                f"Bạch thủ 3 càng Đề (3 số cuối G.ĐB, 1.000 ăn 900.000 cb) ghép lồng trăm + Đề {dec['de2_pick']}.",
-                            )
-                        )
+            if bankrolls[aid] < 0.0:
+                statuses[aid] = "DEBT"
+                if bankrupt_dates[aid] is None:
+                    bankrupt_dates[aid] = d_str
             else:
-                de2_pnl = 0.0
-                de3_pnl = 0.0
+                statuses[aid] = "ACTIVE"
+
+            # Separate Đề 2 số wallet (00-99, 1k ăn 95k) — ALL 11 bots always bet, borrow negative credit & chase losses
+            de2_num = int(dec["de2_pick"])
+            de2_hit = int(y_de2_t[de2_num] > 0.5)
+            de2_stake, de2_mult_used = compute_de2_stake(de2_cb[aid], initial_cb, de2_streaks[aid])
+            de2_gross = de2_stake * de2_hit * mult_de2
+            de2_pnl = de2_gross - de2_stake
+            de2_debt_note = f" [Đang vay âm {de2_cb[aid]:,.0f} cb · gỡ ×{de2_mult_used:.2f}]" if de2_cb[aid] < 0.0 else (f" [Tăng cược gỡ ×{de2_mult_used:.2f}]" if de2_mult_used > 1.05 else "")
+            de2_cb[aid] = de2_cb[aid] + de2_pnl
+            de2_streaks[aid] = 0 if de2_hit > 0 else (de2_streaks[aid] + 1)
+            de2_peak[aid] = max(de2_peak[aid], de2_cb[aid])
+            de2_dd[aid] = max(de2_dd[aid], (de2_peak[aid] - de2_cb[aid]) / max(de2_peak[aid], initial_cb, 1e-9))
+            de2_hits_hist[aid].append(de2_hit)
+            if t >= n_total - 60:
+                alloc_rows.append(
+                    (
+                        d_str,
+                        aid,
+                        "de2",
+                        dec["de2_pick"],
+                        round(de2_stake, 0),
+                        de2_hit,
+                        round(de2_gross, 0),
+                        round(de2_pnl, 0),
+                        0.01,
+                        int(dec["is_event_surge"]),
+                        str(dec["event_tags"]),
+                        f"Bạch thủ Đề 2 số (2 số cuối G.ĐB, 1k ăn 95k) theo {AGENT_CATALOG[idx_a].category}.{de2_debt_note}",
+                    )
+                )
+
+            # Separate 3 càng Đề wallet (000-999, 1k ăn 900k) — ALL 11 bots always bet, borrow negative credit & chase losses
+            de3_num = int(dec["de3_pick"])
+            de3_hit = int(y_de3_t[de3_num] > 0.5)
+            de3_stake, de3_mult_used = compute_de3_stake(de3_cb[aid], initial_cb, de3_streaks[aid])
+            de3_gross = de3_stake * de3_hit * mult_de3
+            de3_pnl = de3_gross - de3_stake
+            de3_debt_note = f" [Đang vay âm {de3_cb[aid]:,.0f} cb · gỡ ×{de3_mult_used:.2f}]" if de3_cb[aid] < 0.0 else (f" [Tăng cược gỡ ×{de3_mult_used:.2f}]" if de3_mult_used > 1.05 else "")
+            de3_cb[aid] = de3_cb[aid] + de3_pnl
+            de3_streaks[aid] = 0 if de3_hit > 0 else (de3_streaks[aid] + 1)
+            de3_peak[aid] = max(de3_peak[aid], de3_cb[aid])
+            de3_dd[aid] = max(de3_dd[aid], (de3_peak[aid] - de3_cb[aid]) / max(de3_peak[aid], initial_cb, 1e-9))
+            de3_hits_hist[aid].append(de3_hit)
+            if t >= n_total - 60:
+                alloc_rows.append(
+                    (
+                        d_str,
+                        aid,
+                        "de3",
+                        dec["de3_pick"],
+                        round(de3_stake, 0),
+                        de3_hit,
+                        round(de3_gross, 0),
+                        round(de3_pnl, 0),
+                        0.001,
+                        int(dec["is_event_surge"]),
+                        str(dec["event_tags"]),
+                        f"Bạch thủ 3 càng Đề (3 số cuối G.ĐB, 1k ăn 900k) ghép lồng trăm + Đề {dec['de2_pick']}.{de3_debt_note}",
+                    )
+                )
 
             # Compute v3 referee metrics
             my_ll = np.asarray(ll_hist[aid], dtype=np.float64)
@@ -422,7 +449,9 @@ def seed_historical_arena(
             hr_nm = (nm_h / nm_tr) if nm_tr > 0 else 0.0
             ev_p = _event_vs_normal_pvalue(ev_h, ev_tr, nm_h, nm_tr)
             cum_roi = (bankrolls[aid] - initial_cb) / initial_cb
-            ref_lbl = _classify_referee_label(aid, statuses[aid], cum_roi, p_all, delta_ll_30, tot_tr)
+            ref_lbl = _classify_referee_label(
+                aid, statuses[aid], cum_roi, p_all, delta_ll_30, tot_tr, ending_cb=bankrolls[aid]
+            )
 
             port_rows.append(
                 (
@@ -453,9 +482,9 @@ def seed_historical_arena(
                 d2_hr30 = float(np.mean(de2_hits_hist[aid][-30:])) if de2_hits_hist[aid] else 0.0
                 d2_roi = (de2_cb[aid] - initial_cb) / initial_cb
                 d2_lbl = (
-                    "Chờ phiên live đầu tiên"
-                    if aid == "bot_event_llm"
-                    else ("Hết vốn Đề (0 cb)" if de2_cb[aid] < ARENA_DE2_UNIT_CB else "Đề 2 số (00–99 · 1k ăn 95k)")
+                    f"Vay âm Đề ({de2_cb[aid]:,.0f} cb)"
+                    if de2_cb[aid] < 0.0
+                    else "Đề 2 số (00–99 · 1k ăn 95k)"
                 )
                 port_rows.append(
                     (
@@ -484,9 +513,9 @@ def seed_historical_arena(
                 d3_hr30 = float(np.mean(de3_hits_hist[aid][-30:])) if de3_hits_hist[aid] else 0.0
                 d3_roi = (de3_cb[aid] - initial_cb) / initial_cb
                 d3_lbl = (
-                    "Chờ phiên live đầu tiên"
-                    if aid == "bot_event_llm"
-                    else ("Hết vốn 3 càng (0 cb)" if de3_cb[aid] < ARENA_DE3_UNIT_CB else "3 càng Đề (000–999 · 1k ăn 900k)")
+                    f"Vay âm 3 càng ({de3_cb[aid]:,.0f} cb)"
+                    if de3_cb[aid] < 0.0
+                    else "3 càng Đề (000–999 · 1k ăn 900k)"
                 )
                 port_rows.append(
                     (
@@ -594,7 +623,9 @@ def seed_historical_arena(
         "replayed_days": int(n_total - start_idx),
         "start_date": str(draws["draw_date"].iloc[start_idx]),
         "end_date": last_date,
-        "bankrupt_agents": [aid for aid, st in statuses.items() if st == "BANKRUPT"],
+        "debt_agents_lo2": [aid for aid, bal in bankrolls.items() if bal < 0.0],
+        "debt_agents_de2": [aid for aid, bal in de2_cb.items() if bal < 0.0],
+        "debt_agents_de3": [aid for aid, bal in de3_cb.items() if bal < 0.0],
         "top3": [{"rank": r["rank"], "agent_id": r["agent_id"], "ending_cb": r["ending_cb"], "roi_pct": round(r["cumulative_roi"] * 100, 2)} for r in lb[:3]],
     }
 
@@ -672,6 +703,11 @@ def commit_next_draw(
     ]
     all_events = user_events + in_events + ext_events
 
+    agent_ids = [am.agent_id for am in AGENT_CATALOG]
+    lo2_streaks = _fetch_loss_streaks(conn, "lo2_nhay", agent_ids)
+    de2_streaks = _fetch_loss_streaks(conn, "de2", agent_ids)
+    de3_streaks = _fetch_loss_streaks(conn, "de3", agent_ids)
+
     council = ArenaBotCouncil(initial_cb=initial_cb)
     council.warmup(X_ext, y_loto_any, t_dict["lo2_count"], t_dict["de3_onehot"], meta_ext, next_idx)
     router = GeminiRouter(root)
@@ -686,9 +722,9 @@ def commit_next_draw(
         bridge_streaks=streaks,
         include_live_llm_bot=True,
         router=router,
+        lo2_loss_streaks=lo2_streaks,
     )
 
-    agent_ids = [am.agent_id for am in AGENT_CATALOG]
     st_target = WEEKDAY_TO_STATION[wd]
     predicted_boards: dict[str, dict[str, Any]] = {}
     for aid in agent_ids:
@@ -763,14 +799,17 @@ def commit_next_draw(
                     str(al["reasoning"]),
                 ),
             )
-        # Separate Đề 2 số (00-99, 1.000 cb ăn 95.000 cb) allocation from its own portfolio
+        # Separate Đề 2 số (00-99, 1.000 cb ăn 95.000 cb) — always active, borrows negative credit & scales up to recover
         d2_nav = de2_lb_map.get(aid, initial_cb)
-        d2_raw = min(d2_nav, initial_cb * 0.01) if d2_nav >= ARENA_DE2_UNIT_CB else 0.0
-        d2_stake = float(int(d2_raw // ARENA_DE2_UNIT_CB) * ARENA_DE2_UNIT_CB)
+        d2_st = de2_streaks.get(aid, 0)
+        d2_stake, d2_mult_used = compute_de2_stake(d2_nav, initial_cb, d2_st)
+        d2_extra = (
+            f" · đang vay âm quỹ Đề ({d2_nav:,.0f} cb), tăng cược gỡ ×{d2_mult_used:.2f} (trượt {d2_st} kỳ)"
+            if d2_nav < 0.0
+            else (f" · tăng cược gỡ ×{d2_mult_used:.2f} (trượt {d2_st} kỳ)" if d2_mult_used > 1.05 else "")
+        )
         d2_reason = (
-            f"Bạch thủ Đề 2 số (2 số cuối G.ĐB, 00–99) theo trường phái {cat_map[aid]} — vốn đều 1% gốc (1.000 cb ăn 95.000 cb)."
-            if d2_stake > 0
-            else "Quỹ Đề 2 số đã cạn vốn (0 cb) — chỉ lưu số dự đoán tham chiếu."
+            f"Bạch thủ Đề 2 số (2 số cuối G.ĐB, 00–99) theo {cat_map[aid]} — đặt {d2_stake:,.0f} cb (1k ăn 95k){d2_extra}."
         )
         conn.execute(
             """
@@ -781,14 +820,17 @@ def commit_next_draw(
             """,
             (target_date, aid, dec["de2_pick"], d2_stake, int(dec["is_event_surge"]), str(dec["event_tags"]), d2_reason),
         )
-        # Separate 3 càng Đề (000-999, 1.000 cb ăn 900.000 cb) allocation from its own portfolio
+        # Separate 3 càng Đề (000-999, 1.000 cb ăn 900.000 cb) — always active, borrows negative credit & scales up to recover
         d3_nav = de3_lb_map.get(aid, initial_cb)
-        d3_raw = min(d3_nav, initial_cb * 0.005) if d3_nav >= ARENA_DE3_UNIT_CB else 0.0
-        d3_stake = float(int(d3_raw // ARENA_DE3_UNIT_CB) * ARENA_DE3_UNIT_CB)
+        d3_st = de3_streaks.get(aid, 0)
+        d3_stake, d3_mult_used = compute_de3_stake(d3_nav, initial_cb, d3_st)
+        d3_extra = (
+            f" · đang vay âm quỹ 3 càng ({d3_nav:,.0f} cb), tăng cược gỡ ×{d3_mult_used:.2f} (trượt {d3_st} kỳ)"
+            if d3_nav < 0.0
+            else (f" · tăng cược gỡ ×{d3_mult_used:.2f} (trượt {d3_st} kỳ)" if d3_mult_used > 1.05 else "")
+        )
         d3_reason = (
-            f"Bạch thủ 3 càng Đề (3 số cuối G.ĐB, 000–999) ghép lồng trăm + Đề {dec['de2_pick']} — vốn đều 0,5% gốc (1.000 cb ăn 900.000 cb)."
-            if d3_stake > 0
-            else "Quỹ 3 càng Đề đã cạn vốn (0 cb) — chỉ lưu số dự đoán tham chiếu."
+            f"Bạch thủ 3 càng Đề (3 số cuối G.ĐB, 000–999) ghép lồng trăm + Đề {dec['de2_pick']} — đặt {d3_stake:,.0f} cb (1k ăn 900k){d3_extra}."
         )
         conn.execute(
             """
@@ -890,11 +932,11 @@ def settle_draw(root: Path, draw_date: str, db_path: Path | None = None) -> dict
     mult_de2 = ARENA_DE2_WIN_PER_UNIT_CB / ARENA_DE2_UNIT_CB    # 95.000 / 1.000 = 95
     mult_de3 = ARENA_DE3_WIN_PER_UNIT_CB / ARENA_DE3_UNIT_CB    # 900.000 / 1.000 = 900
     allocs = conn.execute("SELECT * FROM daily_allocations WHERE draw_date = ?", (draw_date,)).fetchall()
-    pnl_by_agent: dict[str, float] = {}
-    hits_by_agent: dict[str, list[int]] = {}
+    pnl_by_target: dict[str, dict[str, float]] = {"lo2_nhay": {}, "de2": {}, "de3": {}}
+    hits_by_target: dict[str, dict[str, list[int]]] = {"lo2_nhay": {}, "de2": {}, "de3": {}}
 
     for al in allocs:
-        tk = al["target_kind"]
+        tk = str(al["target_kind"])
         num_i = int(al["number_str"])
         if tk == "lo2_nhay":
             hc = int(round(float(y_cnt[num_i])))
@@ -910,72 +952,90 @@ def settle_draw(root: Path, draw_date: str, db_path: Path | None = None) -> dict
             "UPDATE daily_allocations SET hit_count = ?, gross_return_cb = ?, net_pnl_cb = ? WHERE id = ?",
             (hc, round(gross, 0), round(net, 0), al["id"]),
         )
-        if tk == "lo2_nhay":
-            pnl_by_agent[al["agent_id"]] = pnl_by_agent.get(al["agent_id"], 0.0) + net
-            hits_by_agent.setdefault(al["agent_id"], []).append(1 if hc > 0 else 0)
+        if tk in pnl_by_target:
+            aid_row = str(al["agent_id"])
+            pnl_by_target[tk][aid_row] = pnl_by_target[tk].get(aid_row, 0.0) + net
+            hits_by_target[tk].setdefault(aid_row, []).append(1 if hc > 0 else 0)
 
-    # Update agents & insert daily_portfolio snapshot
-    prev_lb = {r["agent_id"]: r for r in fetch_leaderboard(conn, target_kind="lo2_nhay")}
+    # Settle ALL 3 independent wallets (lo2_nhay / de2 / de3) allowing negative credit borrowing (no 0 clamp!)
+    prev_lbs = {
+        tk: {r["agent_id"]: r for r in fetch_leaderboard(conn, target_kind=tk)}
+        for tk in ("lo2_nhay", "de2", "de3")
+    }
     for am in AGENT_CATALOG:
         aid = am.agent_id
-        prev = prev_lb.get(aid, {})
-        cur_cb = float(prev.get("ending_cb", 10_000_000.0))
-        init_cb = float(prev.get("initial_cb", 10_000_000.0))
-        peak_cb = float(prev.get("peak_cb", init_cb))
-        max_dd = float(prev.get("max_drawdown", 0.0))
-        st = str(prev.get("status", "ACTIVE"))
-        b_date = prev.get("bankrupt_date")
+        for tk in ("lo2_nhay", "de2", "de3"):
+            prev = prev_lbs[tk].get(aid, {})
+            cur_cb = float(prev.get("ending_cb", 10_000_000.0))
+            init_cb = float(prev.get("initial_cb", 10_000_000.0))
+            peak_cb = max(init_cb, float(prev.get("peak_cb", init_cb)), cur_cb)
+            max_dd = float(prev.get("max_drawdown", 0.0))
+            b_date = prev.get("bankrupt_date")
 
-        d_pnl = pnl_by_agent.get(aid, 0.0)
-        new_cb = max(0.0, cur_cb + d_pnl)
-        peak_cb = max(peak_cb, new_cb)
-        dd = (peak_cb - new_cb) / max(peak_cb, 1e-9)
-        max_dd = max(max_dd, dd)
-        if st == "ACTIVE" and new_cb < 10_000.0:
-            st = "BANKRUPT"
-            new_cb = 0.0
-            max_dd = 1.0
-            b_date = draw_date
+            d_pnl = pnl_by_target[tk].get(aid, 0.0)
+            new_cb = cur_cb + d_pnl  # allows negative balance (credit borrowing!)
+            peak_cb = max(peak_cb, new_cb)
+            dd = (peak_cb - new_cb) / max(peak_cb, init_cb, 1e-9)
+            max_dd = max(max_dd, dd)
+            st = "DEBT" if new_cb < 0.0 else "ACTIVE"
+            if new_cb < 0.0 and b_date is None:
+                b_date = draw_date
 
-        cum_roi = (new_cb - init_cb) / max(init_cb, 1.0)
-        day_hr = float(np.mean(hits_by_agent[aid])) if aid in hits_by_agent else float(prev.get("hit_rate_30d", 0.0))
-        ref_lbl = _classify_referee_label(
-            aid, st, cum_roi, float(prev.get("paired_pvalue_all", 1.0)), float(prev.get("delta_logloss_30d", 0.0)), 30
-        )
+            cum_roi = (new_cb - init_cb) / max(init_cb, 1.0)
+            day_hr = (
+                float(np.mean(hits_by_target[tk][aid]))
+                if aid in hits_by_target[tk]
+                else float(prev.get("hit_rate_30d", 0.0))
+            )
+            if tk == "lo2_nhay":
+                ref_lbl = _classify_referee_label(
+                    aid,
+                    st,
+                    cum_roi,
+                    float(prev.get("paired_pvalue_all", 1.0)),
+                    float(prev.get("delta_logloss_30d", 0.0)),
+                    30,
+                    ending_cb=new_cb,
+                )
+                conn.execute(
+                    "UPDATE agents SET current_cb = ?, peak_cb = ?, max_drawdown = ?, status = ?, bankrupt_date = ? WHERE agent_id = ?",
+                    (round(new_cb, 0), round(peak_cb, 0), round(max_dd, 6), st, b_date, aid),
+                )
+            elif tk == "de2":
+                ref_lbl = f"Vay âm Đề ({new_cb:,.0f} cb)" if new_cb < 0.0 else "Đề 2 số (00–99 · 1k ăn 95k)"
+            else:
+                ref_lbl = f"Vay âm 3 càng ({new_cb:,.0f} cb)" if new_cb < 0.0 else "3 càng Đề (000–999 · 1k ăn 900k)"
 
-        conn.execute(
-            "UPDATE agents SET current_cb = ?, peak_cb = ?, max_drawdown = ?, status = ?, bankrupt_date = ? WHERE agent_id = ?",
-            (round(new_cb, 0), round(peak_cb, 0), round(max_dd, 6), st, b_date, aid),
-        )
-        conn.execute(
-            """
-            INSERT OR REPLACE INTO daily_portfolio (
-                draw_date, agent_id, target_kind, ending_cb, daily_pnl_cb, cumulative_roi,
-                max_drawdown, v3_weight, delta_logloss_30d, paired_pvalue_all, lift_at_10_30d,
-                hit_rate_30d, hit_rate_all, normal_hit_rate, event_hit_rate,
-                event_days_count, event_vs_normal_p, referee_label
-            ) VALUES (?, ?, 'lo2_nhay', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                draw_date,
-                aid,
-                round(new_cb, 0),
-                round(d_pnl, 0),
-                round(cum_roi, 6),
-                round(max_dd, 6),
-                float(prev.get("v3_weight", 1.0 / len(AGENT_CATALOG))),
-                float(prev.get("delta_logloss_30d", 0.0)),
-                float(prev.get("paired_pvalue_all", 1.0)),
-                float(prev.get("lift_at_10_30d", 1.0)),
-                round(day_hr, 5),
-                float(prev.get("hit_rate_all", day_hr)),
-                float(prev.get("normal_hit_rate", day_hr)),
-                float(prev.get("event_hit_rate", 0.0)),
-                int(prev.get("event_days_count", 0)),
-                float(prev.get("event_vs_normal_p", 1.0)),
-                ref_lbl,
-            ),
-        )
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO daily_portfolio (
+                    draw_date, agent_id, target_kind, ending_cb, daily_pnl_cb, cumulative_roi,
+                    max_drawdown, v3_weight, delta_logloss_30d, paired_pvalue_all, lift_at_10_30d,
+                    hit_rate_30d, hit_rate_all, normal_hit_rate, event_hit_rate,
+                    event_days_count, event_vs_normal_p, referee_label
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    draw_date,
+                    aid,
+                    tk,
+                    round(new_cb, 0),
+                    round(d_pnl, 0),
+                    round(cum_roi, 6),
+                    round(max_dd, 6),
+                    float(prev.get("v3_weight", 1.0 / len(AGENT_CATALOG))),
+                    float(prev.get("delta_logloss_30d", 0.0)),
+                    float(prev.get("paired_pvalue_all", 1.0)),
+                    float(prev.get("lift_at_10_30d", 1.0)),
+                    round(day_hr, 5),
+                    float(prev.get("hit_rate_all", day_hr)),
+                    float(prev.get("normal_hit_rate", day_hr)),
+                    float(prev.get("event_hit_rate", 0.0)),
+                    int(prev.get("event_days_count", 0)),
+                    float(prev.get("event_vs_normal_p", 1.0)),
+                    ref_lbl,
+                ),
+            )
 
     now_iso = datetime.now().isoformat(timespec="seconds")
     conn.execute(

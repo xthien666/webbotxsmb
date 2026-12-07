@@ -5,7 +5,12 @@ from __future__ import annotations
 from pathlib import Path
 import numpy as np
 
-from src.arena.agents import AGENT_CATALOG, ArenaBotCouncil
+from src.arena.agents import (
+    AGENT_CATALOG,
+    ArenaBotCouncil,
+    compute_de2_stake,
+    compute_de3_stake,
+)
 from src.arena.events_detector import detect_indata_events_for_day, find_causal_bridge_streaks
 from src.arena.rule_dsl import get_cached_full_panel
 
@@ -37,5 +42,36 @@ def test_11_agents_produce_valid_probs_and_causal_events() -> None:
         assert p.shape == (100,)
         assert np.all(np.isfinite(p))
         assert np.all((p > 0.0) & (p < 1.0))
+        assert len(decs[am.agent_id]["allocations"]) >= 3  # NO bot ever stands aside!
+        assert sum(a["alloc_cb"] for a in decs[am.agent_id]["allocations"]) >= 81_000.0
         assert len(decs[am.agent_id]["de2_pick"]) == 2
         assert len(decs[am.agent_id]["de3_pick"]) == 3
+
+    # Verify negative-credit borrowing & loss-chasing scales UP stakes across all 3 separate wallets
+    debt_bankrolls = {a.agent_id: -5_000_000.0 for a in AGENT_CATALOG}
+    debt_statuses = {a.agent_id: "DEBT" for a in AGENT_CATALOG}
+    debt_streaks = {a.agent_id: 3 for a in AGENT_CATALOG}
+    decs_debt = council.decide_all_bots(
+        X[idx],
+        feat_idx,
+        meta.iloc[idx],
+        idx,
+        debt_bankrolls,
+        debt_statuses,
+        events,
+        streaks,
+        include_live_llm_bot=False,
+        lo2_loss_streaks=debt_streaks,
+    )
+    for am in AGENT_CATALOG:
+        norm_sum = sum(a["alloc_cb"] for a in decs[am.agent_id]["allocations"])
+        debt_sum = sum(a["alloc_cb"] for a in decs_debt[am.agent_id]["allocations"])
+        assert debt_sum > norm_sum, f"{am.agent_id} should increase Lô stake when in negative debt & losing streak"
+
+    d2_norm, _ = compute_de2_stake(10_000_000.0, 10_000_000.0, 0)
+    d2_debt, m2 = compute_de2_stake(-4_000_000.0, 10_000_000.0, 35)
+    assert d2_debt > d2_norm and m2 > 1.5 and d2_debt % 1_000.0 == 0.0
+
+    d3_norm, _ = compute_de3_stake(10_000_000.0, 10_000_000.0, 0)
+    d3_debt, m3 = compute_de3_stake(-6_000_000.0, 10_000_000.0, 95)
+    assert d3_debt > d3_norm and m3 > 1.5 and d3_debt % 1_000.0 == 0.0

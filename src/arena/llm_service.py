@@ -197,7 +197,7 @@ def generate_daily_commentary_llm(
 ) -> dict[str, Any]:
     """Generate factual Vietnamese daily post-mortem grounded strictly in settled leaderboard numbers."""
     top3 = leaderboard[:3]
-    bankrupt = [a for a in leaderboard if a.get("status") == "BANKRUPT"]
+    in_debt = [a for a in leaderboard if float(a.get("ending_cb", 0.0)) < 0.0]
     e0 = next((a for a in leaderboard if a["agent_id"] == "bot_e0_random"), None)
     kelly = next((a for a in leaderboard if a["agent_id"] == "bot_v4_kelly"), None)
 
@@ -220,12 +220,12 @@ def generate_daily_commentary_llm(
             "ending_cb": round(e0["ending_cb"], 0) if e0 else None,
             "roi_pct": round(e0["cumulative_roi"] * 100.0, 2) if e0 else None,
         },
-        "v4_kelly": {
+        "v4_bayes": {
             "ending_cb": round(kelly["ending_cb"], 0) if kelly else None,
             "roi_pct": round(kelly["cumulative_roi"] * 100.0, 2) if kelly else None,
         },
-        "bankrupt_bots": [
-            {"name": a["display_name"], "bankrupt_date": a.get("bankrupt_date")} for a in bankrupt
+        "in_debt_bots": [
+            {"name": a["display_name"], "ending_cb": round(a["ending_cb"], 0)} for a in in_debt
         ],
         "active_events_count": len(events),
     }
@@ -275,9 +275,9 @@ def generate_daily_commentary_llm(
             f"**{kelly['display_name']}** duy trì **{kelly['ending_cb']:,.0f} cb** (`{kelly['cumulative_roi']*100:+.2f}%`) "
             f"nhờ kỷ luật không giải ngân khi EV âm."
         )
-    if bankrupt:
-        names = ", ".join(f"{b['display_name']} (cháy ngày {b.get('bankrupt_date') or 'N/A'})" for b in bankrupt)
-        parts.append(f"Các bot đã bị loại vì hết vốn mô phỏng: **{names}**.")
+    if in_debt:
+        names = ", ".join(f"{b['display_name']} ({b['ending_cb']:,.0f} cb)" for b in in_debt[:4])
+        parts.append(f"Các bot đang vay vốn âm để gỡ lỗ: **{names}**.")
     return {
         "provider": "deterministic",
         "model_used": "local_template",

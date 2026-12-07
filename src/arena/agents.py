@@ -97,38 +97,38 @@ AGENT_CATALOG: list[AgentMeta] = [
     AgentMeta(
         agent_id="bot_martingale",
         display_name="Bot Gấp Thếp Rủi Ro",
-        category="Minh họa Risk-of-Ruin",
-        sizing_rule="Khởi điểm 1% vốn gốc, cứ lỗ nhân đôi (×2) đến khi cháy",
+        category="Minh họa Gấp Thếp & Vay Âm",
+        sizing_rule="Khởi điểm 3đ (81k cb), cứ lỗ nhân đôi (×2 tới ×64) — thua hết tự vay vốn âm đánh tiếp",
         event_trigger_code="EVT_LOSS_STREAK",
-        description="Dùng tín hiệu bảng đặc trưng, gấp đôi phân bổ cb sau mỗi ngày lỗ.",
-        weakness_note="Gấp thếp trên trò chơi EV âm dẫn tới phá sản (BANKRUPT) khi gặp chuỗi lỗ.",
+        description="Dùng tín hiệu bảng đặc trưng, gấp đôi số điểm sau mỗi kỳ lỗ và tự vay vốn âm để gỡ.",
+        weakness_note="Gấp thếp + vay vốn âm trên trò chơi EV âm làm nợ âm phình to rất nhanh khi gặp chuỗi thua.",
     ),
     AgentMeta(
         agent_id="bot_event_llm",
         display_name="Bot Sự Kiện Thời Sự (LLM)",
         category="AI LLM Tin Tức & Thời Tiết",
-        sizing_rule="Đều tay 3% NAV (chỉ chạy live thật, không bịa quá khứ)",
+        sizing_rule="3% vốn (tăng ×1.3 khi có tin nóng & tăng hệ số gỡ khi lỗ/vay âm)",
         event_trigger_code="EXT_NEWS_RSS",
-        description="Gemini đọc RSS báo chí, thời tiết Hà Nội, lịch âm và sự kiện bạn nhập để chọn số.",
+        description="Gemini đọc RSS báo chí, thời tiết Hà Nội, lịch âm và sự kiện bạn nhập để luôn chọn đủ Lô/Đề/3 càng.",
         weakness_note="Tin tức xã hội độc lập hoàn toàn với kết quả quay thưởng.",
     ),
     AgentMeta(
         agent_id="bot_v4_kelly",
-        display_name="Bot Định Lượng v4 Kelly",
-        category="Chuẩn Kỷ Luật Định Lượng",
-        sizing_rule="Fractional Kelly 0.20 (tự bỏ qua 0 cb khi EV <= 0)",
+        display_name="Bot Định Lượng v4 Bayes",
+        category="Định Lượng E8 Tier-WOR",
+        sizing_rule="Luôn đánh Top 5 hậu nghiệm E8 (3% vốn × hệ số gỡ khi thua/vay âm, không đứng ngoài)",
         event_trigger_code="EVT_STATION_ANOMALY",
-        description="Dùng E8 Tier-WOR James-Stein + cổng EV_LCB > 0; đứng ngoài bảo toàn vốn khi nhiễu.",
-        weakness_note="Gần như không giải ngân trên dữ liệu công bằng (đây là điểm mạnh bảo vệ vốn).",
+        description="Dùng E8 Tier-WOR James-Stein luôn chọn Top 5 số hậu nghiệm cao nhất mỗi ngày cho cả Lô, Đề & 3 càng.",
+        weakness_note="Khi bị ép giải ngân mọi ngày kể cả EV ≤ 0 và tăng vốn gỡ lỗ, rủi ro thua lỗ sẽ bộc lộ rõ.",
     ),
     AgentMeta(
         agent_id="bot_e0_random",
         display_name="Chuẩn Ngẫu Nhiên E0 (Tier-WOR)",
         category="Cột Mốc Đối Chiếu",
-        sizing_rule="Đều tay 3% NAV (5 số ngẫu nhiên chuẩn đều)",
+        sizing_rule="Đều tay 3% vốn (5 số ngẫu nhiên + tự vay âm & tăng vốn gỡ khi lỗ)",
         event_trigger_code="NONE",
         description="Chọn ngẫu nhiên chuẩn đều theo SHA-256 ngày quay để đối chiếu kỹ năng vs ăn may.",
-        weakness_note="Kỳ vọng đúng bằng biên nền lý thuyết (−1% ở bảng 27/99).",
+        weakness_note="Kỳ vọng đúng bằng biên nền lý thuyết (−1% Lô 27k/99k, −5% Đề 1k/95k, −10% 3 càng 1k/900k).",
     ),
 ]
 
@@ -151,6 +151,80 @@ ARENA_DE2_UNIT_CB = 1_000.0            # Đề 2 số: đơn vị cược 1.000 
 ARENA_DE2_WIN_PER_UNIT_CB = 95_000.0   # Đề 2 số: 1.000 cb ăn 95.000 cb (1 ăn 95)
 ARENA_DE3_UNIT_CB = 1_000.0            # 3 càng Đề: đơn vị cược 1.000 cb
 ARENA_DE3_WIN_PER_UNIT_CB = 900_000.0  # 3 càng Đề: 1.000 cb ăn 900.000 cb (1 ăn 900)
+
+
+def compute_lo2_recovery_multiplier(
+    agent_id: str,
+    current_cb: float,
+    initial_cb: float,
+    loss_streak: int,
+) -> float:
+    """
+    Loss-chasing & negative-credit recovery multiplier for the Lô 2 số wallet.
+    Bots NEVER stop when losing or when balance goes negative: they borrow virtual credit
+    and scale bet sizes UP to try to recover losses.
+    """
+    streak = max(0, int(loss_streak))
+    deficit_ratio = max(0.0, (initial_cb - float(current_cb)) / max(initial_cb, 1.0))
+    if agent_id == "bot_martingale":
+        mult = float(2.0 ** min(streak, 6))
+        if current_cb < 0.0:
+            mult *= 1.25
+        return round(min(64.0, mult), 2)
+    streak_boost = 1.0 + 0.25 * min(streak, 6)
+    debt_boost = 1.0 + 0.30 * min(deficit_ratio, 4.0)
+    return round(min(4.5, streak_boost * debt_boost), 2)
+
+
+def compute_de2_stake(
+    current_cb: float,
+    initial_cb: float,
+    loss_streak: int,
+) -> tuple[float, float]:
+    """
+    Separate Đề 2 số wallet sizing (unit = 1.000 cb, payout 1k ăn 95k).
+    Never stops at 0 cb; borrows negative credit and increases stake to chase losses.
+    """
+    base = max(ARENA_DE2_UNIT_CB, initial_cb * 0.01)  # 100.000 cb base
+    streak = max(0, int(loss_streak))
+    deficit_ratio = max(0.0, (initial_cb - float(current_cb)) / max(initial_cb, 1.0))
+    if current_cb < initial_cb or streak >= 15:
+        mult = min(5.0, round(1.0 + 0.25 * (streak // 15) + 0.30 * min(deficit_ratio, 4.0), 2))
+    else:
+        mult = min(2.0, round(current_cb / max(initial_cb, 1.0), 2))
+    stake = float(max(1, int((base * mult) // ARENA_DE2_UNIT_CB)) * ARENA_DE2_UNIT_CB)
+    return stake, mult
+
+
+def compute_de3_stake(
+    current_cb: float,
+    initial_cb: float,
+    loss_streak: int,
+) -> tuple[float, float]:
+    """
+    Separate 3 càng Đề wallet sizing (unit = 1.000 cb, payout 1k ăn 900k).
+    Never stops at 0 cb; borrows negative credit and increases stake to chase losses.
+    """
+    base = max(ARENA_DE3_UNIT_CB, initial_cb * 0.005)  # 50.000 cb base
+    streak = max(0, int(loss_streak))
+    deficit_ratio = max(0.0, (initial_cb - float(current_cb)) / max(initial_cb, 1.0))
+    if current_cb < initial_cb or streak >= 30:
+        mult = min(6.0, round(1.0 + 0.20 * (streak // 30) + 0.25 * min(deficit_ratio, 4.0), 2))
+    else:
+        mult = min(2.0, round(current_cb / max(initial_cb, 1.0), 2))
+    stake = float(max(1, int((base * mult) // ARENA_DE3_UNIT_CB)) * ARENA_DE3_UNIT_CB)
+    return stake, mult
+
+
+def _format_recovery_suffix(current_cb: float, loss_streak: int, rec_mult: float) -> str:
+    parts: list[str] = []
+    if current_cb < 0.0:
+        parts.append(f"Đang vay âm {current_cb:,.0f} cb")
+    if loss_streak >= 1 and rec_mult > 1.05:
+        parts.append(f"gỡ lỗ ×{rec_mult:.2f} (chuỗi thua {loss_streak} kỳ)")
+    elif rec_mult > 1.05:
+        parts.append(f"tăng vốn gỡ ×{rec_mult:.2f}")
+    return (" [" + " · ".join(parts) + "]") if parts else ""
 
 
 def _make_allocations(
@@ -256,6 +330,7 @@ class ArenaBotCouncil:
         bridge_streaks: list[tuple[str, str, int]],
         include_live_llm_bot: bool = False,
         router: GeminiRouter | None = None,
+        lo2_loss_streaks: dict[str, int] | None = None,
     ) -> dict[str, dict[str, Any]]:
         """
         Return per-bot dict:
@@ -266,10 +341,15 @@ class ArenaBotCouncil:
             "event_tags": str,
             "de2_pick": str,
             "de3_pick": str,
+            "recovery_mult": float,
+            "loss_streak": int,
           }
+        All 11 Bots ALWAYS predict and deploy active integer Lô points every draw;
+        losing or negative-balance wallets borrow virtual credit and scale stakes UP to recover.
         """
         ev_map = {e.event_code: e for e in events}
         draw_date = str(meta_row["draw_date"])
+        streaks_map = lo2_loss_streaks or {}
         out: dict[str, dict[str, Any]] = {}
 
         # Secondary target references (Đề 2 số & 3 càng Đề)
@@ -279,11 +359,19 @@ class ArenaBotCouncil:
         else:
             top_de3_num = f"{int(np.argmax(p_de3)):03d}"
 
-        # Helper to skip bankrupt agents cleanly
-        def _active_nav(aid: str) -> float:
-            if statuses.get(aid, "ACTIVE") == "BANKRUPT":
-                return 0.0
-            return max(0.0, float(bankrolls.get(aid, self.initial_cb)))
+        # Never stops at 0: borrows virtual negative credit & scales up to chase losses!
+        def _sizing_context(aid: str, base_pct: float, min_picks: int = 5) -> tuple[float, float, int, str]:
+            cur_cb = float(bankrolls.get(aid, self.initial_cb))
+            st_len = int(streaks_map.get(aid, 0))
+            rec_m = compute_lo2_recovery_multiplier(aid, cur_cb, self.initial_cb, st_len)
+            # Anchor at initial_cb when losing/negative so bets scale UP instead of shrinking
+            base_nav = max(self.initial_cb, cur_cb)
+            raw_budget = base_nav * base_pct * rec_m
+            # Cap single-day Lô budget to prevent runaway overflow over 365 days while clearly showing recovery surge
+            max_cap = max(self.initial_cb * 0.25, base_nav * 0.18)
+            budget = max(min_picks * ARENA_LO2_POINT_CB, min(raw_budget, max_cap))
+            suffix = _format_recovery_suffix(cur_cb, st_len, rec_m)
+            return budget, rec_m, st_len, suffix
 
         # 1. bot_lo_gan (Mean Reversion)
         gap_z = X_day[:, feat_idx["gap_zscore"]]
@@ -293,10 +381,9 @@ class ArenaBotCouncil:
         p_gan = _scores_to_probs(s_gan, strength=0.05)
         top5 = np.argsort(s_gan)[::-1][:5]
         surge = "EVT_EXTREME_GAP" in ev_map
-        nav = _active_nav("bot_lo_gan")
-        budget = min(nav * 0.06, nav * (0.048 if surge else 0.03))
+        budget, rec_m, st_len, suf = _sizing_context("bot_lo_gan", 0.048 if surge else 0.03)
         reasons = {
-            int(k): f"Gan {int(gap_d[k])} ngày (z={gap_z[k]:.1f}, {gap_max_r[k]*100:.0f}% kỷ lục)."
+            int(k): f"Gan {int(gap_d[k])} ngày (z={gap_z[k]:.1f}, {gap_max_r[k]*100:.0f}% kỷ lục).{suf}"
             for k in top5
         }
         out["bot_lo_gan"] = {
@@ -306,6 +393,8 @@ class ArenaBotCouncil:
             "event_tags": "EVT_EXTREME_GAP" if surge else "",
             "de2_pick": f"{int(top5[0]):02d}",
             "de3_pick": f"{int(gap_d[top5[0]]) % 10}{int(top5[0]):02d}",
+            "recovery_mult": rec_m,
+            "loss_streak": st_len,
         }
 
         # 2. bot_bat_trend (Momentum / Hot-Hand)
@@ -317,11 +406,10 @@ class ArenaBotCouncil:
         p_mom = _scores_to_probs(s_mom, strength=0.05)
         top5 = np.argsort(s_mom)[::-1][:5]
         surge = "EVT_HOT_STREAK" in ev_map
-        nav = _active_nav("bot_bat_trend")
-        budget = min(nav * 0.06, nav * (0.052 if surge else 0.035))
+        budget, rec_m, st_len, suf = _sizing_context("bot_bat_trend", 0.052 if surge else 0.035)
         w_mom = np.maximum(0.1, s_mom[top5] - float(np.mean(s_mom)) + 0.1)
         reasons = {
-            int(k): f"Đang chuỗi nóng: {int(round(cnt7[k]))} nháy/7 ngày (tần suất 14d={f14[k]*100:.0f}%)."
+            int(k): f"Đang chuỗi nóng: {int(round(cnt7[k]))} nháy/7 ngày (tần suất 14d={f14[k]*100:.0f}%).{suf}"
             for k in top5
         }
         out["bot_bat_trend"] = {
@@ -331,6 +419,8 @@ class ArenaBotCouncil:
             "event_tags": "EVT_HOT_STREAK" if surge else "",
             "de2_pick": f"{int(top5[0]):02d}",
             "de3_pick": f"{int(round(cnt7[top5[0]])) % 10}{int(top5[0]):02d}",
+            "recovery_mult": rec_m,
+            "loss_streak": st_len,
         }
 
         # 3. bot_nhay_kep (Repeat / Multi-Hit Event Bot)
@@ -343,8 +433,7 @@ class ArenaBotCouncil:
         top5 = np.argsort(s_rep)[::-1][:5]
         surge = "EVT_MULTI_HIT_YESTERDAY" in ev_map
         has_3 = bool(np.any(prev_cnt >= 3.0))
-        nav = _active_nav("bot_nhay_kep")
-        budget = nav * (0.05 if has_3 else (0.04 if surge else 0.025))
+        budget, rec_m, st_len, suf = _sizing_context("bot_nhay_kep", 0.05 if has_3 else (0.04 if surge else 0.025))
         reasons = {}
         for k in top5:
             ki = int(k)
@@ -357,7 +446,8 @@ class ArenaBotCouncil:
                 tags.append("rơi từ G.1")
             if mir_prev[ki] > 0.5:
                 tags.append("số lộn kỳ trước")
-            reasons[ki] = ("Ưu tiên rơi/nháy: " + ", ".join(tags) + ".") if tags else "Nhóm bám đà rơi kỳ trước."
+            base_r = ("Ưu tiên rơi/nháy: " + ", ".join(tags) + ".") if tags else "Nhóm bám đà rơi kỳ trước."
+            reasons[ki] = f"{base_r}{suf}"
         out["bot_nhay_kep"] = {
             "probs_loto27": p_rep,
             "allocations": _make_allocations(top5, np.maximum(0.2, s_rep[top5]), budget, p_rep, reasons, surge, "EVT_MULTI_HIT_YESTERDAY" if surge else ""),
@@ -365,6 +455,8 @@ class ArenaBotCouncil:
             "event_tags": "EVT_MULTI_HIT_YESTERDAY" if surge else "",
             "de2_pick": f"{int(top5[0]):02d}",
             "de3_pick": f"{int(round(prev_cnt[top5[0]])) % 10}{int(top5[0]):02d}",
+            "recovery_mult": rec_m,
+            "loss_streak": st_len,
         }
 
         # 4. bot_cam_dau_duoi (Mute-Digit Event Bot)
@@ -377,10 +469,9 @@ class ArenaBotCouncil:
         p_mute = _scores_to_probs(s_mute, strength=0.045)
         top5 = np.argsort(s_mute)[::-1][:5]
         surge = "EVT_HEAD_TAIL_MUTE" in ev_map
-        nav = _active_nav("bot_cam_dau_duoi")
-        budget = nav * (0.05 if surge else 0.015)
+        budget, rec_m, st_len, suf = _sizing_context("bot_cam_dau_duoi", 0.05 if surge else 0.015)
         reasons = {
-            int(k): f"Đầu {int(k)//10} câm {int(h_mute[k])}d, đuôi {int(k)%10} câm {int(t_mute[k])}d."
+            int(k): f"Đầu {int(k)//10} câm {int(h_mute[k])}d, đuôi {int(k)%10} câm {int(t_mute[k])}d.{suf}"
             for k in top5
         }
         out["bot_cam_dau_duoi"] = {
@@ -390,6 +481,8 @@ class ArenaBotCouncil:
             "event_tags": "EVT_HEAD_TAIL_MUTE" if surge else "",
             "de2_pick": f"{int(top5[0]):02d}",
             "de3_pick": f"{(int(top5[0]) // 10)}{int(top5[0]):02d}",
+            "recovery_mult": rec_m,
+            "loss_streak": st_len,
         }
 
         # 5. bot_bong_cham (Folk Numerology: Tổng / Chạm / Bóng Dương-Âm)
@@ -401,8 +494,7 @@ class ArenaBotCouncil:
         p_bc = _scores_to_probs(s_bc, strength=0.04)
         top5 = np.argsort(s_bc)[::-1][:5]
         surge = "EVT_GDB_DOUBLE" in ev_map
-        nav = _active_nav("bot_bong_cham")
-        budget = nav * (0.045 if surge else 0.03)
+        budget, rec_m, st_len, suf = _sizing_context("bot_bong_cham", 0.045 if surge else 0.03)
         reasons = {}
         for k in top5:
             ki = int(k)
@@ -415,7 +507,8 @@ class ArenaBotCouncil:
                 lbls.append("Trùng tổng G.ĐB")
             if f_tch[ki] > 0.5:
                 lbls.append("Chạm G.ĐB")
-            reasons[ki] = ("Quy tắc dân gian: " + ", ".join(lbls) + ".") if lbls else "Mở rộng dàn chạm G.ĐB."
+            base_r = ("Quy tắc dân gian: " + ", ".join(lbls) + ".") if lbls else "Mở rộng dàn chạm G.ĐB."
+            reasons[ki] = f"{base_r}{suf}"
         out["bot_bong_cham"] = {
             "probs_loto27": p_bc,
             "allocations": _make_allocations(top5, np.maximum(0.5, s_bc[top5]), budget, p_bc, reasons, surge, "EVT_GDB_DOUBLE" if surge else ""),
@@ -423,22 +516,23 @@ class ArenaBotCouncil:
             "event_tags": "EVT_GDB_DOUBLE" if surge else "",
             "de2_pick": f"{int(top5[0]):02d}",
             "de3_pick": f"{(int(top5[0]) % 10)}{int(top5[0]):02d}",
+            "recovery_mult": rec_m,
+            "loss_streak": st_len,
         }
 
         # 6. bot_cau_lag1 (E4 Transition + Dynamic Bridge Streaks)
         p_e4 = self.e4_trans.predict_day(X_day, meta_row, day_idx)
         s_br = p_e4.copy()
         br_reasons: dict[int, str] = {}
-        for bname, num_s, st_len in bridge_streaks[:4]:
+        for bname, num_s, st_len_br in bridge_streaks[:4]:
             ki = int(num_s)
-            s_br[ki] += 0.05 + 0.01 * st_len
-            br_reasons[ki] = f"Cầu vị trí {bname} đang ăn thông {st_len} kỳ liên tiếp."
+            s_br[ki] += 0.05 + 0.01 * st_len_br
+            br_reasons[ki] = f"Cầu vị trí {bname} đang ăn thông {st_len_br} kỳ liên tiếp."
         top5 = np.argsort(s_br)[::-1][:5]
         surge = "EVT_BRIDGE_STREAK_3D" in ev_map
-        nav = _active_nav("bot_cau_lag1")
-        budget = min(nav * 0.06, nav * (0.055 if surge else 0.035))
+        budget, rec_m, st_len, suf = _sizing_context("bot_cau_lag1", 0.055 if surge else 0.035)
         reasons = {
-            int(k): br_reasons.get(int(k), f"Xác suất chuyển tiếp E4 Lag-1 = {p_e4[int(k)]*100:.2f}%.")
+            int(k): f"{br_reasons.get(int(k), f'Xác suất chuyển tiếp E4 Lag-1 = {p_e4[int(k)]*100:.2f}%.')}{suf}"
             for k in top5
         }
         out["bot_cau_lag1"] = {
@@ -448,6 +542,8 @@ class ArenaBotCouncil:
             "event_tags": "EVT_BRIDGE_STREAK_3D" if surge else "",
             "de2_pick": f"{int(top5[0]):02d}",
             "de3_pick": f"{top_de3_num[0]}{int(top5[0]):02d}",
+            "recovery_mult": rec_m,
+            "loss_streak": st_len,
         }
 
         # 7. bot_lich_dai (Calendar & Station Frequency)
@@ -458,11 +554,10 @@ class ArenaBotCouncil:
         p_cal = _scores_to_probs(s_cal, strength=0.04)
         top5 = np.argsort(s_cal)[::-1][:5]
         surge = "EVT_LUNAR_SPECIAL" in ev_map
-        nav = _active_nav("bot_lich_dai")
-        budget = nav * (0.045 if surge else 0.025)
+        budget, rec_m, st_len, suf = _sizing_context("bot_lich_dai", 0.045 if surge else 0.025)
         st_name = str(meta_row["station"])
         reasons = {
-            int(k): f"Tần suất cao tại đài {st_name}: {st100[k]*100:.1f}% (100 kỳ đài)."
+            int(k): f"Tần suất cao tại đài {st_name}: {st100[k]*100:.1f}% (100 kỳ đài).{suf}"
             for k in top5
         }
         out["bot_lich_dai"] = {
@@ -472,115 +567,130 @@ class ArenaBotCouncil:
             "event_tags": "EVT_LUNAR_SPECIAL" if surge else "",
             "de2_pick": f"{int(top5[0]):02d}",
             "de3_pick": f"{int(meta_row.get('weekday', 0))}{int(top5[0]):02d}",
+            "recovery_mult": rec_m,
+            "loss_streak": st_len,
         }
 
-        # 8. bot_martingale (Risk-of-Ruin Demo — doubles stake in integer Lô points after every net loss day!)
+        # 8. bot_martingale (Negative-Credit Martingale — doubles Lô points after every loss, never stops!)
         s_mart = 0.4 * gap_z + 0.4 * ewma + 0.2 * st100
         p_mart = _scores_to_probs(s_mart, strength=0.045)
         top3 = np.argsort(s_mart)[::-1][:3]
-        nav = _active_nav("bot_martingale")
-        base_unit = 3.0 * ARENA_LO2_POINT_CB  # 81,000 cb base (1 điểm = 27.000 cb / số × 3 số)
-        desired = base_unit * (2.0 ** self.martingale_streak)
-        budget = min(nav, desired) if nav >= ARENA_LO2_POINT_CB else 0.0
-        surge_m = self.martingale_streak >= 2
+        mart_cb = float(bankrolls.get("bot_martingale", self.initial_cb))
+        mart_st = max(self.martingale_streak, int(streaks_map.get("bot_martingale", 0)))
+        rec_m = compute_lo2_recovery_multiplier("bot_martingale", mart_cb, self.initial_cb, mart_st)
+        base_unit = 3.0 * ARENA_LO2_POINT_CB  # 81,000 cb base (1 điểm/số × 3 số)
+        budget = max(base_unit, base_unit * rec_m)
+        surge_m = mart_st >= 2 or mart_cb < 0.0
+        debt_tag = f" · đang vay âm {mart_cb:,.0f} cb" if mart_cb < 0.0 else ""
         reasons = {
-            int(k): f"Gấp thếp bậc {self.martingale_streak} (nhân {2**self.martingale_streak}× mức gốc sau {self.martingale_streak} kỳ lỗ)."
+            int(k): f"Gấp thếp bậc {mart_st} (gỡ ×{rec_m:.2f} mức gốc sau {mart_st} kỳ lỗ{debt_tag})."
             for k in top3
         }
         out["bot_martingale"] = {
             "probs_loto27": p_mart,
-            "allocations": _make_allocations(top3, np.ones(3), budget, p_mart, reasons, surge_m, f"MARTINGALE_STEP_{self.martingale_streak}" if surge_m else ""),
+            "allocations": _make_allocations(top3, np.ones(3), budget, p_mart, reasons, surge_m, f"MARTINGALE_STEP_{mart_st}" if surge_m else ""),
             "is_event_surge": surge_m,
-            "event_tags": f"MARTINGALE_STEP_{self.martingale_streak}" if surge_m else "",
+            "event_tags": f"MARTINGALE_STEP_{mart_st}" if surge_m else "",
             "de2_pick": f"{int(top3[0]):02d}",
             "de3_pick": f"{top_de3_num[0]}{int(top3[0]):02d}",
+            "recovery_mult": rec_m,
+            "loss_streak": mart_st,
         }
 
-        # 9. bot_event_llm (External RSS / Weather / Custom Event LLM Bot — live only, never faked historically)
+        # 9. bot_event_llm (Live Gemini on commit; deterministic causal event extraction on historical replay — always active!)
         p_llm = np.full(100, EXACT_LOTO27_PRIOR, dtype=np.float64)
-        llm_allocs: list[dict[str, Any]] = []
         llm_surge = any(e.source_kind in ("external_rss", "user_custom") for e in events)
-        llm_de2 = "00"
+        ev_dicts = [e.to_dict() for e in events]
         if include_live_llm_bot:
-            nav = _active_nav("bot_event_llm")
-            ev_dicts = [e.to_dict() for e in events]
-            picks, model_used = generate_event_bot_picks_llm(
-                router or GeminiRouter(),
-                draw_date=draw_date,
-                station=st_name,
-                events=ev_dicts,
-            )
-            budget = nav * (0.04 if llm_surge else 0.03)
-            idxs = np.array([int(p["number"]) for p in picks], dtype=np.int32)
-            wts = np.array([float(p["weight"]) for p in picks], dtype=np.float64)
-            for p_item in picks:
-                p_llm[int(p_item["number"])] = min(0.65, EXACT_LOTO27_PRIOR + 0.06 * float(p_item["weight"]) * 5.0)
-            reasons_l = {int(p["number"]): f"[{model_used}] {p['reason']}" for p in picks}
-            llm_allocs = _make_allocations(idxs, wts, budget, p_llm, reasons_l, llm_surge, "EXT_NEWS_RSS" if llm_surge else "EXT_LUNAR_DATE")
-            if len(idxs) > 0:
-                llm_de2 = f"{int(idxs[0]):02d}"
+            active_router = router or GeminiRouter()
+        else:
+            active_router = GeminiRouter(root=None)
+            active_router.api_key = ""  # strictly offline deterministic causal extraction during historical replay
+        picks, model_used = generate_event_bot_picks_llm(
+            active_router,
+            draw_date=draw_date,
+            station=st_name,
+            events=ev_dicts,
+        )
+        budget, rec_m, st_len, suf = _sizing_context("bot_event_llm", 0.04 if llm_surge else 0.03)
+        idxs = np.array([int(p["number"]) for p in picks], dtype=np.int32)
+        wts = np.array([float(p["weight"]) for p in picks], dtype=np.float64)
+        for p_item in picks:
+            p_llm[int(p_item["number"])] = min(0.65, EXACT_LOTO27_PRIOR + 0.06 * float(p_item["weight"]) * 5.0)
+        reasons_l = {int(p["number"]): f"[{model_used}] {p['reason']}{suf}" for p in picks}
+        llm_allocs = _make_allocations(idxs, wts, budget, p_llm, reasons_l, llm_surge, "EXT_NEWS_RSS" if llm_surge else "EXT_LUNAR_DATE")
+        llm_de2 = f"{int(idxs[0]):02d}" if len(idxs) > 0 else "00"
         out["bot_event_llm"] = {
             "probs_loto27": p_llm,
             "allocations": llm_allocs,
-            "is_event_surge": llm_surge and include_live_llm_bot,
-            "event_tags": "EXT_NEWS_RSS" if (llm_surge and include_live_llm_bot) else "",
+            "is_event_surge": llm_surge,
+            "event_tags": "EXT_NEWS_RSS" if llm_surge else "EXT_LUNAR_DATE",
             "de2_pick": llm_de2,
             "de3_pick": f"{top_de3_num[0]}{llm_de2}",
+            "recovery_mult": rec_m,
+            "loss_streak": st_len,
         }
 
-        # 10. bot_v4_kelly (Quantitative Guard — E8 Tier-WOR James-Stein + Fractional Kelly EV Gate)
+        # 10. bot_v4_kelly (Always-Active Quantitative E8 Tier-WOR Bayes — NEVER stands aside!)
         mu_e8 = self.e8_count.predict_day(X_day, meta_row, day_idx)  # expected count (sum=27)
         p_v4 = np.clip(1.0 - np.exp(-mu_e8 * (EXACT_LOTO27_PRIOR / EXACT_LO2_COUNT_MEAN)), 0.01, 0.95)
-        nav = _active_nav("bot_v4_kelly")
-        k_idx, k_stakes = size_kelly_day(
+        surge_v4 = "EVT_STATION_ANOMALY" in ev_map
+        budget, rec_m, st_len, suf = _sizing_context("bot_v4_kelly", 0.045 if surge_v4 else 0.03)
+        # Check Kelly positive-EV picks first; ALWAYS fill up to Top 5 highest-posterior E8 numbers
+        k_idx, _ = size_kelly_day(
             mu_e8,
             prior_prob=EXACT_LO2_COUNT_MEAN,
             spec=self.payout_spec_lo2,
-            bankroll=nav,
+            bankroll=max(self.initial_cb, float(bankrolls.get("bot_v4_kelly", self.initial_cb))),
             kelly_fraction=0.20,
             max_daily_risk=0.02,
             max_single_bet=0.01,
             max_bets_per_day=5,
             shrink_factor=0.50,
         )
-        surge_v4 = "EVT_STATION_ANOMALY" in ev_map
-        v4_allocs: list[dict[str, Any]] = []
-        for ki, st_cb in zip(k_idx, k_stakes):
-            ki_int = int(ki)
-            pts = int(float(st_cb) // ARENA_LO2_POINT_CB)
-            if pts < 1:
-                continue
-            amt = float(pts * ARENA_LO2_POINT_CB)
-            v4_allocs.append(
-                {
-                    "target_kind": "lo2_nhay",
-                    "number_str": f"{ki_int:02d}",
-                    "alloc_cb": amt,
-                    "points": pts,
-                    "prob_est": round(float(p_v4[ki_int]), 6),
-                    "is_event_surge": 1 if surge_v4 else 0,
-                    "event_tags": "EVT_STATION_ANOMALY" if surge_v4 else "KELLY_EV_PASS",
-                    "reasoning": f"Cận dưới EV_LCB > 0 ({pts} điểm = {amt:,.0f} cb; dự báo {mu_e8[ki_int]:.4f} nháy vs nền 0.2700).",
-                }
+        kelly_set = {int(x) for x in k_idx}
+        e8_order = np.argsort(mu_e8)[::-1]
+        top5_v4_list: list[int] = [int(x) for x in k_idx[:5]]
+        for cand in e8_order:
+            ci = int(cand)
+            if ci not in top5_v4_list:
+                top5_v4_list.append(ci)
+            if len(top5_v4_list) >= 5:
+                break
+        top5_v4 = np.array(top5_v4_list[:5], dtype=np.int32)
+        w_v4 = np.array(
+            [max(0.1, float(mu_e8[k]) - EXACT_LO2_COUNT_MEAN + 0.05) * (1.35 if k in kelly_set else 1.0) for k in top5_v4],
+            dtype=np.float64,
+        )
+        reasons_v4 = {
+            int(k): (
+                f"Top hậu nghiệm E8 Tier-WOR (dự báo {mu_e8[k]:.4f} nháy vs nền 0.2700"
+                + (", vượt ngưỡng EV_LCB" if k in kelly_set else ", giải ngân liên tục không đứng ngoài")
+                + f").{suf}"
             )
-        v4_top_de2 = f"{int(np.argmax(mu_e8)):02d}"
+            for k in top5_v4
+        }
+        v4_tag = "EVT_STATION_ANOMALY" if surge_v4 else ("KELLY_EV_PASS" if kelly_set else "ALWAYS_PLAY_E8")
+        v4_allocs = _make_allocations(top5_v4, w_v4, budget, p_v4, reasons_v4, surge_v4, v4_tag)
+        v4_top_de2 = f"{int(top5_v4[0]):02d}"
         out["bot_v4_kelly"] = {
             "probs_loto27": p_v4,
             "allocations": v4_allocs,
-            "is_event_surge": surge_v4 and len(v4_allocs) > 0,
-            "event_tags": "EVT_STATION_ANOMALY" if (surge_v4 and len(v4_allocs) > 0) else "",
+            "is_event_surge": surge_v4,
+            "event_tags": v4_tag,
             "de2_pick": v4_top_de2,
             "de3_pick": f"{top_de3_num[0]}{v4_top_de2}",
+            "recovery_mult": rec_m,
+            "loss_streak": st_len,
         }
 
-        # 11. bot_e0_random (Exact Tier-WOR Uniform Dice Benchmark — deterministic seed per date)
+        # 11. bot_e0_random (Exact Tier-WOR Uniform Dice Benchmark — always active + negative credit recovery)
         seed_int = int(hashlib.sha256(f"e0_bench_{draw_date}".encode("utf-8")).hexdigest()[:8], 16)
         rng = np.random.default_rng(seed_int)
         rand5 = rng.choice(100, size=5, replace=False)
         p_e0 = np.full(100, EXACT_LOTO27_PRIOR, dtype=np.float64)
-        nav = _active_nav("bot_e0_random")
-        budget = nav * 0.03
-        reasons_e0 = {int(k): "Chọn ngẫu nhiên chuẩn đều (mốc đối chiếu E0 Tier-WOR)." for k in rand5}
+        budget, rec_m, st_len, suf = _sizing_context("bot_e0_random", 0.03)
+        reasons_e0 = {int(k): f"Chọn ngẫu nhiên chuẩn đều (mốc đối chiếu E0 Tier-WOR).{suf}" for k in rand5}
         e0_de2 = f"{int(rand5[0]):02d}"
         out["bot_e0_random"] = {
             "probs_loto27": p_e0,
@@ -589,6 +699,8 @@ class ArenaBotCouncil:
             "event_tags": "",
             "de2_pick": e0_de2,
             "de3_pick": f"{int(rng.integers(0, 10))}{e0_de2}",
+            "recovery_mult": rec_m,
+            "loss_streak": st_len,
         }
 
         return out
@@ -746,20 +858,19 @@ def synthesize_predicted_27_board(
     prizes["g7"] = g7_last2
 
     heads_table = _compute_heads_table(prizes)
-    highlighted = ordered_active if status == "ACTIVE" else []
+    highlighted = list(ordered_active)
 
     total_cb = sum(float(al["alloc_cb"]) for al in allocations)
-    if status == "BANKRUPT":
-        summary_note = "Bot đã CHÁY TÀI KHOẢN (0 cb) — bảng dự đoán 27 giải chỉ lưu đối chiếu học thuật, không giải ngân."
-    elif agent_id == "bot_v4_kelly" and not allocations:
+    total_pts = int(round(total_cb / ARENA_LO2_POINT_CB))
+    nums_str = ", ".join(ordered_active)
+    if status == "DEBT":
         summary_note = (
-            f"Dự báo 27 giải theo Bayes Tier-WOR (Đề {de2_clean}, 3C {de3_clean}), "
-            "nhưng Cổng Kelly quyết định ĐỨNG NGOÀI (0 cb) vì EV ≤ 0."
+            f"Đang VAY VỐN ÂM & tăng điểm gỡ lỗ — giải ngân {total_pts} điểm ({total_cb:,.0f} cb) vào "
+            f"{len(ordered_active)} số Lô ({nums_str}) · Đề {de2_clean} · 3 càng {de3_clean}."
         )
     elif allocations:
-        nums_str = ", ".join(ordered_active)
         summary_note = (
-            f"Giải ngân {total_cb:,.0f} cb vào {len(ordered_active)} số Lô ({nums_str}) · "
+            f"Giải ngân {total_pts} điểm ({total_cb:,.0f} cb) vào {len(ordered_active)} số Lô ({nums_str}) · "
             f"Đề {de2_clean} · 3 càng {de3_clean}."
         )
     else:
@@ -795,8 +906,6 @@ def synthesize_consensus_board(
 
     for am in AGENT_CATALOG:
         aid = am.agent_id
-        if statuses.get(aid, "ACTIVE") == "BANKRUPT":
-            continue
         dec = decisions.get(aid)
         if not dec:
             continue

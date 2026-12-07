@@ -647,8 +647,8 @@ export default function App() {
                                 <span>{isCons ? "★ Hội đồng AI" : `#${b.rank} ${b.display_name}`}</span>
                                 {!isCons && (
                                   <span className="tab-sub">
-                                    {b.status === "BANKRUPT"
-                                      ? "CHÁY"
+                                    {b.ending_cb < 0
+                                      ? `VAY ÂM`
                                       : `${b.cumulative_roi_pct >= 0 ? "+" : ""}${b.cumulative_roi_pct.toFixed(0)}%`}
                                   </span>
                                 )}
@@ -671,10 +671,8 @@ export default function App() {
                                     {" · "}
                                     <span
                                       className={`badge ${
-                                        activePredBoard.status === "BANKRUPT"
+                                        activePredBoard.ending_cb < 0
                                           ? "badge-red"
-                                          : activePredBoard.agent_id === "bot_v4_kelly"
-                                          ? "badge-green"
                                           : "badge-gray"
                                       }`}
                                     >
@@ -770,11 +768,9 @@ export default function App() {
                                     <div style={{ fontSize: 11, color: "#64748b" }}>
                                       {isCons
                                         ? "Tổng hợp trọng số NAV & đồng thuận"
-                                        : b.status === "BANKRUPT"
-                                        ? "ĐÃ CHÁY (0 cb)"
-                                        : b.total_alloc_cb > 0
-                                        ? `Đánh ${b.lo2_picks.length} số (${fmtShortCb(b.total_alloc_cb)} cb) · ROI ${b.cumulative_roi_pct >= 0 ? "+" : ""}${b.cumulative_roi_pct.toFixed(1)}%`
-                                        : `ĐỨNG NGOÀI (0 cb) · ROI ${b.cumulative_roi_pct >= 0 ? "+" : ""}${b.cumulative_roi_pct.toFixed(1)}%`}
+                                        : b.ending_cb < 0
+                                        ? `VAY ÂM (${fmtShortCb(b.ending_cb)}) · Đánh ${b.lo2_picks.length} số (${fmtShortCb(b.total_alloc_cb)} cb)`
+                                        : `Đánh ${b.lo2_picks.length} số (${fmtShortCb(b.total_alloc_cb)} cb) · ROI ${b.cumulative_roi_pct >= 0 ? "+" : ""}${b.cumulative_roi_pct.toFixed(1)}%`}
                                     </div>
                                   </div>
                                   {!isCons && (
@@ -918,8 +914,7 @@ export default function App() {
                                   : todayTarget === "de2"
                                   ? b.de2_picks || []
                                   : b.de3_picks || [];
-                              const isOutOfFunds =
-                                (todayTarget === "lo2_nhay" && b.status === "BANKRUPT") || b.ending_cb < 1000;
+                              const isInDebt = Number(b.ending_cb) < 0;
                               return (
                                 <tr
                                   key={b.agent_id}
@@ -945,66 +940,44 @@ export default function App() {
                                     </div>
                                   </td>
                                   <td className="text-right">
-                                    <div>{fmtCb(b.ending_cb)}</div>
+                                    <div className={isInDebt ? "neg" : ""}>{fmtCb(b.ending_cb)}</div>
                                     <div className={b.cumulative_roi_pct >= 0 ? "pos" : "neg"}>
+                                      {isInDebt && <span className="badge badge-red" style={{ marginRight: 4 }}>VAY ÂM</span>}
                                       {b.cumulative_roi_pct >= 0 ? "+" : ""}
                                       {b.cumulative_roi_pct.toFixed(1)}%
                                     </div>
                                   </td>
                                   <td>
-                                    {isOutOfFunds && activeList.every((p) => p.alloc_cb <= 0) ? (
-                                      <div>
-                                        <span className="badge badge-red">HẾT VỐN QUỸ NÀY (0 cb)</span>
-                                        {activeList.length > 0 && (
-                                          <span style={{ fontSize: 11.5, color: "#64748b", marginLeft: 6 }}>
-                                            Tham chiếu: <b>{activeList[0].number}</b>
+                                    <div>
+                                      {activeList.map((p: any, pi: number) => (
+                                        <button
+                                          key={pi}
+                                          type="button"
+                                          className="num-pill"
+                                          title={p.reasoning}
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            sendChat(`Kiểm tra số ${p.number} hôm nay`);
+                                          }}
+                                        >
+                                          <span>{p.number}</span>
+                                          <span className="cb-sub">
+                                            {todayTarget === "lo2_nhay" && p.points > 0
+                                              ? `${p.points}đ · ${fmtShortCb(p.alloc_cb)}`
+                                              : fmtShortCb(p.alloc_cb)}
                                           </span>
-                                        )}
-                                      </div>
-                                    ) : activeList.length === 0 ? (
-                                      <span className="badge badge-green">ĐỨNG NGOÀI (0 cb — EV ≤ 0)</span>
-                                    ) : (
-                                      <div>
-                                        {activeList.map((p: any, pi: number) => (
-                                          <button
-                                            key={pi}
-                                            type="button"
-                                            className="num-pill"
-                                            title={p.reasoning}
-                                            onClick={(e) => {
-                                              e.stopPropagation();
-                                              sendChat(`Kiểm tra số ${p.number} hôm nay`);
-                                            }}
-                                          >
-                                            <span>{p.number}</span>
-                                            <span className="cb-sub">
-                                              {todayTarget === "lo2_nhay" && p.points > 0
-                                                ? `${p.points}đ · ${fmtShortCb(p.alloc_cb)}`
-                                                : p.alloc_cb > 0
-                                                ? fmtShortCb(p.alloc_cb)
-                                                : "0 cb"}
-                                            </span>
-                                          </button>
-                                        ))}
-                                        {todayTarget === "lo2_nhay" && activeList[0]?.event_tags && (
-                                          <div style={{ marginTop: 2 }}>
-                                            <span className="badge badge-amber">{activeList[0].event_tags}</span>
-                                          </div>
-                                        )}
-                                      </div>
-                                    )}
+                                        </button>
+                                      ))}
+                                      {todayTarget === "lo2_nhay" && activeList[0]?.event_tags && (
+                                        <div style={{ marginTop: 2 }}>
+                                          <span className="badge badge-amber">{activeList[0].event_tags}</span>
+                                        </div>
+                                      )}
+                                    </div>
                                   </td>
                                   <td className="text-right">{b.hit_rate_30d_pct.toFixed(1)}%</td>
                                   <td>
-                                    <span
-                                      className={`badge ${
-                                        isOutOfFunds
-                                          ? "badge-red"
-                                          : b.agent_id === "bot_v4_kelly" && todayTarget === "lo2_nhay"
-                                          ? "badge-green"
-                                          : "badge-gray"
-                                      }`}
-                                    >
+                                    <span className={`badge ${isInDebt ? "badge-red" : "badge-gray"}`}>
                                       {b.referee_label}
                                     </span>
                                     {todayTarget === "lo2_nhay" && (
@@ -1101,8 +1074,8 @@ export default function App() {
                               {lbTarget === "lo2_nhay"
                                 ? a.sizing_rule
                                 : lbTarget === "de2"
-                                ? "Đề 2 số: đều 1% gốc (100k cb · 1k ăn 95k)"
-                                : "3 càng Đề: đều 0,5% gốc (50k cb · 1k ăn 900k)"}{" "}
+                                ? "Đề 2 số: từ 100k cb (tự vay âm & tăng gỡ · 1k ăn 95k)"
+                                : "3 càng Đề: từ 50k cb (tự vay âm & tăng gỡ · 1k ăn 900k)"}{" "}
                               ·{" "}
                               <span style={{ color: "#1d4ed8", fontWeight: 600 }}>
                                 {lbTarget === "lo2_nhay"
@@ -1113,7 +1086,14 @@ export default function App() {
                               </span>
                             </div>
                           </td>
-                          <td className="text-right">{fmtCb(a.ending_cb)}</td>
+                          <td className={`text-right ${a.ending_cb < 0 ? "neg" : ""}`}>
+                            {fmtCb(a.ending_cb)}
+                            {a.ending_cb < 0 && (
+                              <div>
+                                <span className="badge badge-red">VAY ÂM</span>
+                              </div>
+                            )}
+                          </td>
                           <td className={`text-right ${a.cumulative_roi >= 0 ? "pos" : "neg"}`}>
                             {fmtPct(a.cumulative_roi, true)}
                           </td>
@@ -1129,7 +1109,7 @@ export default function App() {
                             </div>
                           </td>
                           <td>
-                            <span className={`badge ${a.status === "BANKRUPT" ? "badge-red" : "badge-gray"}`}>
+                            <span className={`badge ${a.ending_cb < 0 ? "badge-red" : "badge-gray"}`}>
                               {a.referee_label}
                             </span>
                             <div style={{ fontSize: 11, color: "#64748b" }}>
@@ -1537,10 +1517,8 @@ export default function App() {
                       <span className="badge badge-red">{botDetail.profile.target_title}</span>
                       <span
                         className={`badge ${
-                          botDetail.profile.status === "BANKRUPT"
+                          botDetail.profile.ending_cb < 0
                             ? "badge-red"
-                            : botDetail.profile.agent_id === "bot_v4_kelly" && botDetailTarget === "lo2_nhay"
-                            ? "badge-green"
                             : "badge-blue"
                         }`}
                       >

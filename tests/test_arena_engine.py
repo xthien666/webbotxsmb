@@ -18,9 +18,8 @@ def test_seed_historical_arena_and_commit_next(tmp_path: Path) -> None:
     lb = fetch_leaderboard(conn, target_kind="lo2_nhay")
     assert len(lb) == 11
     for a in lb:
-        assert a["ending_cb"] >= 0.0
-        assert 0.0 <= a["max_drawdown"] <= 1.0
-        assert a["status"] in ("ACTIVE", "BANKRUPT")
+        assert a["max_drawdown"] >= 0.0
+        assert a["status"] in ("ACTIVE", "DEBT")
     # Verify secondary de2 and de3 leaderboards exist too
     lb_de2 = fetch_leaderboard(conn, target_kind="de2")
     lb_de3 = fetch_leaderboard(conn, target_kind="de3")
@@ -64,3 +63,16 @@ def test_seed_historical_arena_and_commit_next(tmp_path: Path) -> None:
     assert c_res["status"] == "LOCKED"
     assert len(c_res["sha256_hash"]) == 64
     assert c_res["n_agents_committed"] == 11
+
+    # Verify ALL 11 bots (including bot_v4_kelly & bots in negative debt) ALWAYS deploy > 0 cb in ALL 3 targets
+    conn2 = connect_db(db_file)
+    for tk, unit in (("lo2_nhay", 27_000.0), ("de2", 1_000.0), ("de3", 1_000.0)):
+        by_ag = conn2.execute(
+            "SELECT agent_id, SUM(alloc_cb) AS s FROM daily_allocations WHERE draw_date = ? AND target_kind = ? GROUP BY agent_id",
+            (c_res["draw_date"], tk),
+        ).fetchall()
+        assert len(by_ag) == 11, f"All 11 bots must actively bet in {tk}"
+        for row in by_ag:
+            assert float(row["s"]) >= unit
+            assert float(row["s"]) % unit == 0.0
+    conn2.close()

@@ -260,7 +260,7 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
                         "display_name": agent["display_name"],
                         "category": agent["category"],
                         "sizing_rule": agent["sizing_rule"],
-                        "status": agent["status"],
+                        "status": "DEBT" if float(agent["ending_cb"]) < 0.0 else "ACTIVE",
                         "ending_cb": agent["ending_cb"],
                         "cumulative_roi_pct": round(agent["cumulative_roi"] * 100.0, 2),
                         "hit_rate_30d_pct": round(agent["hit_rate_30d"] * 100.0, 2),
@@ -430,7 +430,7 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
                 "baseline_prob_pct": 1.00,
                 "baseline_note": "Chuẩn nền Đề 2 số: 1,00% (1/100)",
                 "asset_label": "Tài sản Đề 2 số (từ 10M cb)",
-                "sizing_note": "Đánh đều 1% vốn gốc (100.000 cb/kỳ) vào bạch thủ Đề 2 số (1.000 ăn 95.000 cb)",
+                "sizing_note": "Khởi điểm 100k cb/kỳ (1k ăn 95k) — tự vay vốn âm & tăng cược gỡ lỗ khi trượt/âm quỹ",
             },
             "de3": {
                 "short_name": "3 càng Đề",
@@ -440,7 +440,7 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
                 "baseline_prob_pct": 0.10,
                 "baseline_note": "Chuẩn nền 3 càng Đề: 0,10% (1/1.000)",
                 "asset_label": "Tài sản 3 càng Đề (từ 10M cb)",
-                "sizing_note": "Đánh đều 0,5% vốn gốc (50.000 cb/kỳ) vào bạch thủ 3 càng G.ĐB (1.000 ăn 900.000 cb)",
+                "sizing_note": "Khởi điểm 50k cb/kỳ (1k ăn 900k) — tự vay vốn âm & tăng cược gỡ lỗ khi trượt/âm quỹ",
             },
         }
         tmeta = target_meta_map[target]
@@ -508,16 +508,18 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
                 (target_date, agent_id),
             ).fetchall()
             nav_cb = float(agent["ending_cb"])
+            init_cb_val = float(agent["initial_cb"])
             by_kind: dict[str, list[dict[str, Any]]] = {"lo2_nhay": [], "de2": [], "de3": []}
             for a in a_rows:
                 tk_row = str(a["target_kind"])
                 nav_for_kind = float(lb_all_targets.get(tk_row, {}).get(agent_id, {}).get("ending_cb", nav_cb))
+                denom_kind = max(init_cb_val, nav_for_kind)
                 by_kind.setdefault(tk_row, []).append(
                     {
                         "number": a["number_str"],
                         "alloc_cb": float(a["alloc_cb"]),
                         "points": int(round(float(a["alloc_cb"]) / 27_000.0)) if tk_row == "lo2_nhay" else 0,
-                        "pct_of_nav": round((float(a["alloc_cb"]) / nav_for_kind * 100.0) if nav_for_kind > 0 else 0.0, 2),
+                        "pct_of_nav": round((float(a["alloc_cb"]) / denom_kind * 100.0) if denom_kind > 0 else 0.0, 2),
                         "prob_est": float(a["prob_est"]),
                         "is_event_surge": bool(a["is_event_surge"]),
                         "event_tags": a["event_tags"],
@@ -528,56 +530,45 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
             active_picks = by_kind.get(target, [])
             tot_cb = sum(x["alloc_cb"] for x in active_picks)
             tot_pts = sum(int(x.get("points", 0)) for x in active_picks)
-            pct_nav = round((tot_cb / nav_cb * 100.0) if nav_cb > 0 else 0.0, 2)
+            denom_cur = max(init_cb_val, nav_cb)
+            pct_nav = round((tot_cb / denom_cur * 100.0) if denom_cur > 0 else 0.0, 2)
             is_surge = any(x["is_event_surge"] for x in active_picks) and target == "lo2_nhay"
             ev_tags = active_picks[0]["event_tags"] if (active_picks and target == "lo2_nhay") else ""
+            debt_prefix = (
+                f"Đang VAY VỐN ÂM ({nav_cb:,.0f} cb) và đánh to hơn để gỡ! "
+                if nav_cb < 0.0
+                else (
+                    f"Đang âm so với vốn gốc ({nav_cb:,.0f} cb / 10M cb) nên tăng cược để gỡ. "
+                    if nav_cb < init_cb_val
+                    else ""
+                )
+            )
 
             if target == "lo2_nhay":
-                if agent["status"] == "BANKRUPT":
-                    how_text = (
-                        f"Quỹ Lô 2 số đã CHÁY TÀI KHOẢN (0 cb) từ ngày {agent.get('bankrupt_date') or 'trước đó'} "
-                        "nên không giải ngân thêm ở mục Lô 2 số."
-                    )
-                elif not active_picks:
-                    how_text = (
-                        f"Kỳ {target_date}, ở mục Lô 2 số (00–99 · 1 điểm = 27.000 cb ăn 99.000 cb/nháy), Bot áp dụng luật `{agent['sizing_rule']}` "
-                        "và quyết định ĐỨNG NGOÀI (0 cb) vì không tìm thấy cơ hội vượt ngưỡng EV dương."
-                    )
-                else:
-                    surge_note = (
-                        f" Đang KÍCH HOẠT SỰ KIỆN ({ev_tags}) nên hệ thống tăng phân bổ vốn theo luật sự kiện."
-                        if is_surge
-                        else " Chạy ở chế độ ngày thường (không có sự kiện bùng nổ riêng)."
-                    )
-                    how_text = (
-                        f"Kỳ {target_date}, ở mục Lô 2 số (00–99 · 1 điểm = 27.000 cb ăn 99.000 cb/nháy), Bot giải ngân tổng cộng "
-                        f"{tot_pts} điểm = {tot_cb:,.0f} cb ({pct_nav:.2f}% vốn Lô NAV hiện tại) vào {len(active_picks)} số Lô theo luật: "
-                        f"{agent['sizing_rule']}.{surge_note}"
-                    )
+                surge_note = (
+                    f" Đang KÍCH HOẠT SỰ KIỆN ({ev_tags}) kết hợp tăng điểm."
+                    if is_surge
+                    else ""
+                )
+                how_text = (
+                    f"{debt_prefix}Kỳ {target_date}, ở mục Lô 2 số (00–99 · 1 điểm = 27.000 cb ăn 99.000 cb/nháy), "
+                    f"Bot giải ngân {tot_pts} điểm = {tot_cb:,.0f} cb ({pct_nav:.2f}% mức vốn quy chiếu) "
+                    f"vào {len(active_picks)} số Lô theo luật: {agent['sizing_rule']}.{surge_note}"
+                )
             elif target == "de2":
-                if tot_cb <= 0:
-                    how_text = (
-                        f"Kỳ {target_date}, quỹ Đề 2 số (00–99 · 1.000 cb ăn 95.000 cb) hiện còn {nav_cb:,.0f} cb — "
-                        "không giải ngân thêm, chỉ hiển thị số dự đoán G.ĐB tham chiếu."
-                    )
-                else:
-                    num_str = active_picks[0]["number"] if active_picks else "—"
-                    how_text = (
-                        f"Kỳ {target_date}, ở mục Đề 2 số G.ĐB (00–99 · 1.000 cb ăn 95.000 cb), Bot đánh bạch thủ số {num_str} "
-                        f"với mức vốn cố định {tot_cb:,.0f} cb ({pct_nav:.2f}% quỹ Đề hiện tại; trúng ăn 95× = {tot_cb * 95:,.0f} cb)."
-                    )
+                num_str = active_picks[0]["number"] if active_picks else "—"
+                how_text = (
+                    f"{debt_prefix}Kỳ {target_date}, ở mục Đề 2 số G.ĐB (00–99 · 1.000 cb ăn 95.000 cb), "
+                    f"Bot đánh bạch thủ số {num_str} với mức cược {tot_cb:,.0f} cb "
+                    f"(trúng ăn 95× = {tot_cb * 95:,.0f} cb; quỹ Đề tách riêng hoàn toàn khỏi Lô & 3 càng)."
+                )
             else:
-                if tot_cb <= 0:
-                    how_text = (
-                        f"Kỳ {target_date}, quỹ 3 càng Đề (000–999 · 1.000 cb ăn 900.000 cb) đã cạn vốn ({nav_cb:,.0f} cb) — "
-                        "không giải ngân thêm, chỉ lưu số 3 càng G.ĐB tham chiếu."
-                    )
-                else:
-                    num_str = active_picks[0]["number"] if active_picks else "—"
-                    how_text = (
-                        f"Kỳ {target_date}, ở mục 3 càng Đề G.ĐB (000–999 · 1.000 cb ăn 900.000 cb), Bot đánh bạch thủ số {num_str} "
-                        f"với mức vốn cố định {tot_cb:,.0f} cb ({pct_nav:.2f}% quỹ 3 càng hiện tại; trúng ăn 900× = {tot_cb * 900:,.0f} cb)."
-                    )
+                num_str = active_picks[0]["number"] if active_picks else "—"
+                how_text = (
+                    f"{debt_prefix}Kỳ {target_date}, ở mục 3 càng Đề G.ĐB (000–999 · 1.000 cb ăn 900.000 cb), "
+                    f"Bot đánh bạch thủ số {num_str} với mức cược {tot_cb:,.0f} cb "
+                    f"(trúng ăn 900× = {tot_cb * 900:,.0f} cb; quỹ 3 càng tách riêng hoàn toàn khỏi Lô & Đề)."
+                )
 
             pb_row = conn.execute(
                 "SELECT * FROM daily_predicted_boards WHERE draw_date = ? AND agent_id = ?",
@@ -679,7 +670,7 @@ def create_app(root: Path | None = None, db_path: Path | None = None, visibility
                 "category": agent["category"],
                 "sizing_rule": tmeta["sizing_note"] or agent["sizing_rule"],
                 "event_trigger_code": agent["event_trigger_code"],
-                "status": "BANKRUPT" if float(agent["ending_cb"]) < 1_000.0 else agent["status"],
+                "status": "DEBT" if float(agent["ending_cb"]) < 0.0 else "ACTIVE",
                 "bankrupt_date": agent.get("bankrupt_date") if target == "lo2_nhay" else None,
                 "description": agent["description"],
                 "weakness_note": agent["weakness_note"],
